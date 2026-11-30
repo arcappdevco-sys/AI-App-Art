@@ -15,14 +15,14 @@ import {
 } from "./StoryboardData";
 
 export const STORYBOARD_FRAME_MODELS = [
-  { id: "gpt-image-2.6-sunburst", label: "GPT Image 2.6 · Sunburst", provider: "OpenAI" },
-  { id: "gpt-image-2.6-flare", label: "GPT Image 2.6 · Flare", provider: "OpenAI" },
   { id: "gemini-2.5-flash-image", label: "Nano Banana · Gemini API", provider: "Google Gemini" },
   { id: "gemini-3.1-flash-image", label: "Nano Banana 2 · Gemini API", provider: "Google Gemini" },
   { id: "fal-ai/nano-banana", label: "Nano Banana · fal", provider: "fal" },
   { id: "fal-ai/nano-banana-pro", label: "Nano Banana Pro · fal", provider: "fal" },
   { id: "fal-ai/nano-banana-2", label: "Nano Banana 2 · fal", provider: "fal" },
   { id: "google/nano-banana-2.1", label: "Nano Banana 2.1 · fal", provider: "fal" },
+  { id: "gpt-image-2.6-sunburst", label: "GPT Image 2.6 · Sunburst", provider: "OpenAI" },
+  { id: "gpt-image-2.6-flare", label: "GPT Image 2.6 · Flare", provider: "OpenAI" },
   { id: `${FLUX3_MODEL_PREFIX}text-to-image`, label: "FLUX 3 · Atlas Cloud", provider: "Atlas Cloud" },
 ] as const;
 

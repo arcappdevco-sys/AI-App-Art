@@ -38,9 +38,21 @@ const { PROJECT_COMPOSITOR_DOCUMENT_FILE_NAME } = require(
 const { createProjectVideoEditorState, PROJECT_VIDEO_EDITOR_DOCUMENT_FILE_NAME } = require(
   path.join(__dirname, "..", "src", "lib", "project-video-editor.ts"),
 );
-const { PROJECT_WORKSPACE_DOCUMENT_FILE_NAME } = require(
+const { PROJECT_WORKSPACE_DOCUMENT_FILE_NAME, createProjectWorkspaceDocument, normalizeProjectWorkspaceDocument } = require(
   path.join(__dirname, "..", "src", "lib", "project-workspace.ts"),
 );
+
+test("project workspace preserves separate Storyboard 2 workflows and last selections", () => {
+  const state = {
+    version: 1, activeWorkflowId: "s2", activeView: "storyboard2",
+    workflows: [{ id: "original" }, { id: "s2", workspace: "storyboard2" }],
+    characters: [{ id: "original-character" }],
+    lastWorkflowId: "original", lastStoryboard2WorkflowId: "s2",
+  };
+  const document = createProjectWorkspaceDocument(state, "project-1");
+  const restored = normalizeProjectWorkspaceDocument(JSON.parse(JSON.stringify(document)), "project-1").state;
+  assert.deepEqual(restored, state);
+});
 
 function createDirectoryHandle(files = new Map()) {
   return {
@@ -713,6 +725,53 @@ test("exports and imports a portable project package with workspace and media", 
     await (await readProjectMediaAssetFile(destination, projectManifest.id, "package-media")).text(),
     "package video",
   );
+});
+
+test("project package preserves Storyboard 2 character assets and approvals", async () => {
+  const source = createMemoryDirectoryHandle();
+  const { manifest } = await readOrCreateProjectManifest(source);
+  const assetId = "character-reference:hero-1";
+  const heroManifest = await addMediaToProjectFolder(source, manifest, {
+    id: assetId, name: "hero.png", mediaKind: "image", mimeType: "image/png",
+    source: { kind: "storage", storageKey: assetId }, metadata: {},
+  }, new File(["hero image"], "hero.png", { type: "image/png" }));
+  const approvedHero = {
+    assetId, characterSnapshot: '{"id":"robot"}', model: "gemini-2.5-flash-image", createdAt: 123,
+  };
+  const sheetId = "character-reference:sheet-1";
+  const sheetManifest = await addMediaToProjectFolder(source, heroManifest, {
+    id: sheetId, name: "sheet.png", mediaKind: "image", mimeType: "image/png",
+    source: { kind: "storage", storageKey: sheetId }, metadata: {},
+  }, new File(["sheet image"], "sheet.png", { type: "image/png" }));
+  const approvedSheet = {
+    assetId: sheetId, heroAssetId: assetId, characterSnapshot: approvedHero.characterSnapshot,
+    model: "gemini-2.5-flash-image", createdAt: 124,
+  };
+  const viewId = "character-reference:turnaround-1";
+  const projectManifest = await addMediaToProjectFolder(source, sheetManifest, {
+    id: viewId, name: "view.png", mediaKind: "image", mimeType: "image/png",
+    source: { kind: "storage", storageKey: viewId }, metadata: {},
+  }, new File(["view image"], "view.png", { type: "image/png" }));
+  const approvedViews = { "three-quarter": {
+    assetId: viewId, heroAssetId: assetId, sheetAssetId: sheetId, characterSnapshot: approvedHero.characterSnapshot,
+    view: "three-quarter", model: "gemini-2.5-flash-image", createdAt: 125,
+  } };
+  const workspace = {
+    version: 1, activeWorkflowId: "storyboard-2", activeView: "storyboard2",
+    workflows: [{ id: "storyboard-2", workspace: "storyboard2", nodes: [
+      { id: "hero", data: { type: "storyboard2/hero", params: { approvedHero } } },
+      { id: "sheet", data: { type: "storyboard2/reference-sheet", params: { approvedSheet } } },
+      { id: "turn", data: { type: "storyboard2/turnaround", params: { approvedViews, view: "three-quarter" } } },
+    ], edges: [] }],
+  };
+  await saveProjectWorkspaceState(source, projectManifest.id, workspace);
+  const packageBlob = await exportProjectPackage(source, projectManifest.id);
+  const destination = createMemoryDirectoryHandle();
+  await importProjectPackageIntoFolder(packageBlob, destination);
+  assert.deepEqual(await loadProjectWorkspaceState(destination, projectManifest.id), workspace);
+  assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, assetId)).text(), "hero image");
+  assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, sheetId)).text(), "sheet image");
+  assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, viewId)).text(), "view image");
 });
 
 test("imports a complete workspace even when media files need relinking", async () => {

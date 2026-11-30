@@ -11,6 +11,11 @@ import { FLUX3_DEFAULTS, FLUX3_NODE_TYPE, normalizeFlux3Params } from "./flux3";
 import { FLUX3_VIDEO_DEFAULTS, FLUX3_VIDEO_NODE_TYPE } from "./flux3-video";
 import { executeWorkflowAtlas } from "./workflow-atlas";
 import { uploadFalImageReferences } from "./fal-image-upload";
+import { normalizeStoryboardCharacterAnalysis } from "./storyboard-character-analysis";
+import { approvedCharacterOutput } from "./storyboard2-character-review";
+import { approvedHeroOutput } from "./storyboard2-hero";
+import { approvedSheetOutput } from "./storyboard2-sheet";
+import { approvedTurnaroundOutput } from "./storyboard2-turnaround";
 import {
   extractVfxFrame,
   VFX_EXTRACT_FRAME_NODE_TYPE,
@@ -20,6 +25,81 @@ import {
 } from "./vfx-relight";
 
 fal.config({ proxyUrl: "/api/fal/proxy" });
+
+const storyboardScript: NodeDef = {
+  type: "storyboard2/script",
+  label: "Script and characters",
+  category: "Input",
+  inputs: {},
+  outputs: { script: "text", characters: "text" },
+  params: [
+    { key: "script", label: "Script", kind: "textarea", default: "" },
+    { key: "fileName", label: "File", kind: "text", default: "" },
+    { key: "analysis", label: "Character analysis", kind: "text", default: "" },
+  ],
+  execute: async ({ params }) => {
+    const script = typeof params.script === "string" ? params.script : "";
+    const analysis = typeof params.analysis === "string" ? params.analysis : "";
+    if (!script.trim()) throw new Error("Upload or paste a script first.");
+    if (!analysis) throw new Error("Analyze the script's characters before running this workflow.");
+    const characters = normalizeStoryboardCharacterAnalysis(JSON.parse(analysis), script);
+    return { script, characters: JSON.stringify(characters) };
+  },
+};
+
+const storyboardCharacterReview: NodeDef = {
+  type: "storyboard2/character-review",
+  label: "Character review",
+  category: "Assistant",
+  inputs: { script: "text", characters: "text" },
+  outputs: { characters: "text" },
+  params: [{ key: "review", label: "Character review", kind: "text", default: null }],
+  execute: async ({ inputs, params }) => ({
+    characters: JSON.stringify(approvedCharacterOutput(params.review, inputs.script, inputs.characters)),
+  }),
+};
+
+const storyboardHero: NodeDef = {
+  type: "storyboard2/hero",
+  label: "Hero image",
+  category: "Assistant",
+  inputs: { characters: "text" },
+  outputs: { image: "image" },
+  params: [
+    { key: "characterId", label: "Character", kind: "text", default: "" },
+    { key: "model", label: "Model", kind: "text", default: "gemini-2.5-flash-image" },
+    { key: "aspectRatio", label: "Aspect ratio", kind: "text", default: "3:4" },
+    { key: "style", label: "Visual style", kind: "textarea", default: "" },
+  ],
+  execute: async ({ inputs, params }) => ({ image: approvedHeroOutput(params, inputs.characters) }),
+};
+
+const storyboardSheet: NodeDef = {
+  type: "storyboard2/reference-sheet",
+  label: "Character reference sheet",
+  category: "Assistant",
+  inputs: { hero: "image" },
+  outputs: { image: "image" },
+  params: [
+    { key: "model", label: "Model", kind: "text", default: "gemini-2.5-flash-image" },
+    { key: "aspectRatio", label: "Aspect ratio", kind: "text", default: "16:9" },
+  ],
+  execute: async ({ inputs, params }) => ({ image: approvedSheetOutput(params, inputs.hero) }),
+};
+
+const storyboardTurnaround: NodeDef = {
+  type: "storyboard2/turnaround",
+  label: "Character turnaround",
+  category: "Assistant",
+  inputs: { sheet: "image" },
+  outputs: { image: "image" },
+  params: [
+    { key: "view", label: "View", kind: "text", default: "three-quarter" },
+    { key: "model", label: "Model", kind: "text", default: "gemini-2.5-flash-image" },
+    { key: "aspectRatio", label: "Aspect ratio", kind: "text", default: "3:4" },
+  ],
+  execute: async ({ inputs, params }) => ({ image: approvedTurnaroundOutput(params, inputs.sheet) }),
+};
 
 async function callFal(endpoint: string, input: Record<string, unknown>, log: (m: string) => void, signal?: AbortSignal) {
   try {
@@ -1162,7 +1242,7 @@ const flux3Video: NodeDef = {
 
 export const registry: Record<string, NodeDef> = Object.fromEntries(
   [
-    prompt, number, image, videoInput, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
+    prompt, number, image, videoInput, storyboardScript, storyboardCharacterReview, storyboardHero, storyboardSheet, storyboardTurnaround, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
     seedanceVideo, klingVideo, veoVideo, googleOmniVideo, wanVideo, miniMaxVideo, flux3Image, flux3Video,
     vfxExtractFrame, vfxLightingReference, vfxVideoRefine, preview,
   ].map((d) => [d.type, d])

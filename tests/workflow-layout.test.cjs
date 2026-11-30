@@ -26,6 +26,20 @@ function edge(source, target) {
   return { id: `${source}-${target}`, source, target };
 }
 
+test("layouts storyboard workflows top-to-bottom and separates independent branches", () => {
+  const nodes = [
+    node("script", "storyboard2/script", 0, 0, 360, 300),
+    node("image", "google/gemini-image", 0, 0, 250, 400),
+    node("preview", "output/preview", 0, 0, 250, 180),
+    node("other", "input/prompt", 0, 0, 250, 180),
+  ];
+  const result = autoLayoutWorkflow(nodes, [edge("script", "image"), edge("image", "preview")], [], () => undefined, "vertical");
+  const positions = new Map(result.nodes.map((item) => [item.id, item.position]));
+  assert.ok(positions.get("image").y >= positions.get("script").y + 300);
+  assert.ok(positions.get("preview").y >= positions.get("image").y + 400);
+  assert.ok(positions.get("other").x >= positions.get("script").x + 360);
+});
+
 test("layouts a connected sample left-to-right and groups it under its model label", () => {
   const nodes = [
     node("preview", "output/preview", 900, 600, 180, 120),

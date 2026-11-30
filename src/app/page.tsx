@@ -27,12 +27,13 @@ import { normalizeKlingParams, KLING_MODELS, KLING_TASKS } from "@/lib/kling";
 import { normalizeWanParams, WAN_NODE_TYPE } from "@/lib/wan";
 import { deleteWanDocument } from "@/lib/wan-storage";
 import { MINIMAX_NODE_TYPE, normalizeMiniMaxParams } from "@/lib/minimax";
-import { FLUX3_NODE_TYPE, normalizeFlux3Params } from "@/lib/flux3";
+import { FLUX3_DEFAULTS, FLUX3_NODE_TYPE, normalizeFlux3Params } from "@/lib/flux3";
 import { FLUX3_VIDEO_NODE_TYPE } from "@/lib/flux3-video";
 import {
   createFirstLastFrameWorkflowNodes,
   createImageToVideoWorkflowNodes,
   createWorkflowNodes,
+  createCharacterSheetWorkflowNodes,
   getFirstLastFrameModelOptions,
   getImageToVideoModelOptions,
   getStoryboardVideoParamOverrides,
@@ -46,7 +47,7 @@ import {
 } from "@/lib/vfx-relight";
 import { validateWorkflow, type WorkflowValidationIssue } from "@/lib/workflow-validation";
 import type { Graph, NodeStatus } from "@/lib/types";
-import WorkflowNode, { WorkflowRunContext } from "@/components/WorkflowNode";
+import WorkflowNode, { WorkflowRunContext, mediaFileType, resolveMediaBlob } from "@/components/WorkflowNode";
 import VideoEditor, { type VideoAsset } from "@/components/VideoEditor";
 import Compositor from "@/components/Compositor";
 import StoryboardTab from "@/components/StoryboardTab";
@@ -70,13 +71,26 @@ import {
 } from "@/lib/StoryboardData";
 import {
   buildStoryboardVideoPrompt,
+  characterWithUnapprovedSheet,
   collectStoryboardVideoCandidates,
   rebindStoryboardWorkflowReferences,
   resolveWorkflowCharacterReferences,
   resolveWorkflowStoryboardFrames,
+  resolveCharacterSheetTarget,
   type StoryboardVideoCandidate,
 } from "@/lib/storyboard-workflow";
-import { loadApprovedCharacterReferenceImage } from "@/lib/project-character-reference";
+import { loadApprovedCharacterReferenceImage, loadCharacterReferenceFile } from "@/lib/project-character-reference";
+import { buildStoryboardCharacterSheetPrompt } from "@/lib/StoryboardFrameGeneration";
+import { storyboardImageDataUrl, storyboardReferenceImageDataUrl } from "@/lib/StoryboardImages";
+import {
+  buildHeroPrompt, connectedHeroCharacters, HERO_MODELS, HERO_RATIOS, heroCharacterSnapshot, parseHeroAsset,
+} from "@/lib/storyboard2-hero";
+import { buildReferenceSheetPrompt, connectedSheetSource, parseSheetAsset, SHEET_MODELS } from "@/lib/storyboard2-sheet";
+import {
+  buildTurnaroundPrompt, connectedTurnaroundSource, turnaroundAssetForView, turnaroundView,
+} from "@/lib/storyboard2-turnaround";
+import { inspectImageDataUrlMetadata } from "@/lib/project-media-browser";
+import { normalizeStoryboardCharacterAnalysis } from "@/lib/storyboard-character-analysis";
 import {
   createUnknownMediaAssetMetadata,
   workflowOutputMediaId,
@@ -167,6 +181,7 @@ type SavedWorkflow = {
   groups: CanvasGroup[];
   storyboard: StoryboardData;
   updatedAt: number;
+  workspace?: "storyboard2";
 };
 
 type WorkflowLibrary = {
@@ -175,6 +190,8 @@ type WorkflowLibrary = {
   workflows: SavedWorkflow[];
   characters: StoryboardCharacter[];
   activeView: ProjectWorkspaceView;
+  lastWorkflowId?: string;
+  lastStoryboard2WorkflowId?: string;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -345,6 +362,7 @@ function normalizeWorkflowLibrary(value: unknown): {
     return {
       id: item.id,
       ...normalizeWorkflow(sanitized.workflow),
+      ...(item.workspace === "storyboard2" ? { workspace: "storyboard2" as const } : {}),
       updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
     };
   });
@@ -383,6 +401,12 @@ function normalizeWorkflowLibrary(value: unknown): {
       workflows: workflowsWithoutEmbeddedCharacters,
       characters,
       activeView: isProjectWorkspaceView(value.activeView) ? value.activeView : "workflow",
+      lastWorkflowId: workflows.find((workflow) => workflow.id === value.lastWorkflowId && !workflow.workspace)?.id
+        ?? workflows.find((workflow) => workflow.id === activeWorkflowId && !workflow.workspace)?.id
+        ?? workflows.find((workflow) => !workflow.workspace)?.id,
+      lastStoryboard2WorkflowId: workflows.find((workflow) => workflow.id === value.lastStoryboard2WorkflowId && workflow.workspace === "storyboard2")?.id
+        ?? workflows.find((workflow) => workflow.id === activeWorkflowId && workflow.workspace === "storyboard2")?.id
+        ?? workflows.find((workflow) => workflow.workspace === "storyboard2")?.id,
     },
     removedConnections,
   };
@@ -486,6 +510,11 @@ export default function Page() {
   const [storyboard, setStoryboard] = useState<StoryboardData>(() => createEmptyStoryboard());
   const [projectCharacters, setProjectCharacters] = useState<StoryboardCharacter[]>([]);
   const [storyboardClearKey, setStoryboardClearKey] = useState(0);
+  const [characterSheetReturnKey, setCharacterSheetReturnKey] = useState(0);
+  const characterReviewDirty = useRef(false);
+  const onCharacterReviewDirtyChange = useCallback((dirty: boolean) => {
+    characterReviewDirty.current = dirty;
+  }, []);
 
   const clearStoryboard = () => {
     setStoryboard(createEmptyStoryboard());
@@ -541,6 +570,8 @@ export default function Page() {
   const workflowsRef = useRef<SavedWorkflow[]>([]);
   const projectCharactersRef = useRef<StoryboardCharacter[]>([]);
   const activeWorkflowIdRef = useRef("");
+  const lastWorkflowIdRef = useRef("");
+  const lastStoryboard2WorkflowIdRef = useRef("");
   const ollamaPromptContextRef = useRef<OllamaPromptContext | null>(null);
   const projectSessionRef = useRef<ProjectFolderSession | null>(null);
   const registeredMediaUrls = useRef(new Map<string, string>());
@@ -557,7 +588,7 @@ export default function Page() {
       `${workflowSessionKey}:${activeWorkflowId}`,
     )
     : null, [activeView, activeWorkflowId, storyboard, workflowSessionKey]);
-  const ollamaWorkflowContext = useMemo(() => activeView === "workflow" && activeWorkflowId
+  const ollamaWorkflowContext = useMemo(() => (activeView === "workflow" || activeView === "storyboard2") && activeWorkflowId
     ? createOllamaWorkflowContext(
       nodes,
       edges,
@@ -613,6 +644,15 @@ export default function Page() {
     await refreshProjectMediaAssets();
     return registered.id;
   }, [refreshProjectMediaAssets]);
+  const loadStoryboard2Hero = useCallback(async (assetId: string) => {
+    const session = projectSessionRef.current;
+    const file = await loadCharacterReferenceFile(assetId, session);
+    if ((projectSessionRef.current?.sessionKey ?? null) !== (session?.sessionKey ?? null)) {
+      throw new Error("The project changed while loading this hero image.");
+    }
+    if (!file.type.startsWith("image/")) throw new Error("The saved hero is not an image.");
+    return file;
+  }, []);
   const registerEditorSaveHandler = useCallback((handler: (() => Promise<void>) | null) => {
     editorSaveHandler.current = handler;
     setRegisteredSaveHandlers((current) => current.editor === (handler !== null)
@@ -951,6 +991,8 @@ export default function Page() {
           workflowsRef.current = library.workflows;
           projectCharactersRef.current = library.characters;
           activeWorkflowIdRef.current = library.activeWorkflowId;
+          lastWorkflowIdRef.current = library.lastWorkflowId ?? library.workflows.find((workflow) => !workflow.workspace)?.id ?? "";
+          lastStoryboard2WorkflowIdRef.current = library.lastStoryboard2WorkflowId ?? "";
           setWorkflows(library.workflows);
           setProjectCharacters(library.characters);
           setActiveWorkflowId(library.activeWorkflowId);
@@ -1029,6 +1071,8 @@ export default function Page() {
       groups,
       storyboard: { ...storyboard, characters: [] },
       updatedAt: Date.now(),
+      ...(workflowsRef.current.find((workflow) => workflow.id === activeId)?.workspace === "storyboard2"
+        ? { workspace: "storyboard2" as const } : {}),
     };
     const nextWorkflows = workflowsRef.current.some((workflow) => workflow.id === activeId)
       ? workflowsRef.current.map((workflow) => workflow.id === activeId ? current : workflow)
@@ -1039,6 +1083,8 @@ export default function Page() {
       workflows: nextWorkflows,
       characters: projectCharacters,
       activeView,
+      lastWorkflowId: lastWorkflowIdRef.current || undefined,
+      lastStoryboard2WorkflowId: lastStoryboard2WorkflowIdRef.current || undefined,
     };
     if (projectSession) {
       workflowsRef.current = nextWorkflows;
@@ -1067,6 +1113,10 @@ export default function Page() {
       return false;
     }
   }, [activeView, edges, groups, nodes, projectCharacters, projectSession, setEdges, storyboard, workflowName, workflowSessionKey]);
+  const saveWorkflowLocallyRef = useRef(saveWorkflowLocally);
+  useEffect(() => {
+    saveWorkflowLocallyRef.current = saveWorkflowLocally;
+  }, [saveWorkflowLocally]);
 
   const saveProjectNow = useCallback(async () => {
     if (!projectSession) throw new Error("Open a project folder before saving the project.");
@@ -1134,7 +1184,7 @@ export default function Page() {
       const type = (node.data as { type?: string }).type;
       if (!type || type.startsWith("input/") || type.startsWith("output/")) return undefined;
       return registry[type]?.label ?? type;
-    });
+    }, activeView === "storyboard2" ? "vertical" : "horizontal");
     setNodes(layout.nodes);
     setGroups(layout.groups);
     setStorageStatus("Canvas organized");
@@ -1158,8 +1208,20 @@ export default function Page() {
   const addNode = (type: string, groupExample = false, dropPosition?: { x: number; y: number }) => {
     const def = registry[type];
     if (!def) return;
-    const position = dropPosition ?? { x: 100 + nodes.length * 30, y: 100 + nodes.length * 30 };
+    const position = dropPosition ?? (activeView === "storyboard2"
+      ? {
+        x: nodes[0]?.position.x ?? 120,
+        y: Math.max(80, ...nodes.map((node) =>
+          node.position.y + (node.measured?.height ?? node.height ?? 500))) + 100,
+      }
+      : { x: 100 + nodes.length * 30, y: 100 + nodes.length * 30 });
     const additions = createWorkflowNodes(type, registry, position);
+    if (activeView === "storyboard2" && additions.nodes.length > 1) {
+      const layout = autoLayoutWorkflow(additions.nodes, additions.edges, [], () => undefined, "vertical");
+      additions.nodes = layout.nodes.map((node) => ({
+        ...node, position: { x: node.position.x + position.x - 80, y: node.position.y + position.y - 80 },
+      }));
+    }
     setNodes((ns) => [...ns, ...additions.nodes]);
     if (additions.edges.length) setEdges((es) => [...es, ...additions.edges]);
     if (groupExample && additions.nodes.length) {
@@ -1189,13 +1251,23 @@ export default function Page() {
 
   const addVfxRelightWorkflow = () => {
     try {
-      const additions = createVfxRelightWorkflow(registry, {
-        x: 100 + nodes.length * 30,
-        y: 100 + nodes.length * 20,
-      });
+      const position = activeView === "storyboard2"
+        ? {
+          x: nodes[0]?.position.x ?? 120,
+          y: Math.max(80, ...nodes.map((node) =>
+            node.position.y + (node.measured?.height ?? node.height ?? 500))) + 100,
+        }
+        : { x: 100 + nodes.length * 30, y: 100 + nodes.length * 20 };
+      const additions = createVfxRelightWorkflow(registry, position);
+      if (activeView === "storyboard2") {
+        const layout = autoLayoutWorkflow(additions.nodes, additions.edges, [], () => undefined, "vertical");
+        additions.nodes = layout.nodes.map((node) => ({
+          ...node, position: { x: node.position.x + position.x - 80, y: node.position.y + position.y - 80 },
+        }));
+      }
       setNodes((current) => [...current, ...additions.nodes]);
       setEdges((current) => [...current, ...additions.edges]);
-      setActiveView("workflow");
+      if (activeView !== "storyboard2") setActiveView("workflow");
       setStorageStatus("VFX relighting workflow added");
       setStorageError("");
     } catch (error) {
@@ -1564,6 +1636,46 @@ export default function Page() {
         (character) => loadApprovedCharacterReferenceImage(character, projectSessionRef.current),
         referenceScopeIds,
       );
+      const sessionAtStart = projectSessionRef.current;
+      graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
+        if (node.type !== "storyboard2/hero" || (referenceScopeIds && !referenceScopeIds.has(node.id))
+          || !node.params.approvedHero) return node;
+        const asset = parseHeroAsset(node.params.approvedHero);
+        const file = await loadCharacterReferenceFile(asset.assetId, sessionAtStart);
+        const image = await storyboardReferenceImageDataUrl(file);
+        if ((projectSessionRef.current?.sessionKey ?? null) !== (sessionAtStart?.sessionKey ?? null)) {
+          throw new Error("The project changed while loading an approved hero image.");
+        }
+        return { ...node, params: { ...node.params, resolvedHeroImage: image } };
+      }));
+      graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
+        if (node.type !== "storyboard2/reference-sheet" || (referenceScopeIds && !referenceScopeIds.has(node.id))
+          || !node.params.approvedSheet) return node;
+        const source = connectedSheetSource(node.id, nodes, edges);
+        const asset = parseSheetAsset(node.params.approvedSheet);
+        const file = await loadCharacterReferenceFile(asset.assetId, sessionAtStart);
+        const image = await storyboardReferenceImageDataUrl(file);
+        if ((projectSessionRef.current?.sessionKey ?? null) !== (sessionAtStart?.sessionKey ?? null)) {
+          throw new Error("The project changed while loading an approved reference sheet.");
+        }
+        return { ...node, params: { ...node.params, resolvedSheetImage: image,
+          sourceHeroAssetId: source.asset.assetId, sourceHeroSnapshot: source.asset.characterSnapshot } };
+      }));
+      graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
+        if (node.type !== "storyboard2/turnaround" || (referenceScopeIds && !referenceScopeIds.has(node.id))) return node;
+        const view = turnaroundView(node.params.view);
+        const asset = turnaroundAssetForView(node.params.approvedViews, view);
+        if (!asset) return node;
+        const source = connectedTurnaroundSource(node.id, nodes, edges);
+        const file = await loadCharacterReferenceFile(asset.assetId, sessionAtStart);
+        const image = await storyboardReferenceImageDataUrl(file);
+        if ((projectSessionRef.current?.sessionKey ?? null) !== (sessionAtStart?.sessionKey ?? null)) {
+          throw new Error("The project changed while loading an approved turnaround view.");
+        }
+        return { ...node, params: { ...node.params, resolvedTurnaroundImage: image,
+          sourceHeroAssetId: source.asset.assetId, sourceSheetAssetId: source.sheet.assetId,
+          sourceCharacterSnapshot: source.asset.characterSnapshot } };
+      }));
     } catch (error) {
       alert(error instanceof Error ? error.message : "Could not resolve a storyboard or character reference.");
       return;
@@ -1608,7 +1720,11 @@ export default function Page() {
         signal: abort.current.signal,
         onStatus: (id, status: NodeStatus, info) =>
           patch(id, info === undefined ? { status } : { status, log: info }),
-        onOutput: (id, outputs) => patch(id, { outputs }),
+        onOutput: (id, outputs) => {
+          if (!["storyboard2/hero", "storyboard2/reference-sheet", "storyboard2/turnaround"].includes(
+            graph.nodes.find((node) => node.id === id)?.type ?? "",
+          )) patch(id, { outputs });
+        },
         onParams: (id, params) => setNodes((current) => current.map((node) => {
           if (node.id !== id) return node;
           const currentParams = isRecord(node.data.params) ? node.data.params : {};
@@ -1823,10 +1939,16 @@ export default function Page() {
       workflows: nextWorkflows,
       characters: projectCharactersRef.current,
       activeView,
+      lastWorkflowId: nextWorkflows.find((workflow) => workflow.id === nextActiveId && !workflow.workspace)?.id
+        ?? nextWorkflows.find((workflow) => workflow.id === lastWorkflowIdRef.current && !workflow.workspace)?.id,
+      lastStoryboard2WorkflowId: nextWorkflows.find((workflow) => workflow.id === nextActiveId && workflow.workspace === "storyboard2")?.id
+        ?? nextWorkflows.find((workflow) => workflow.id === lastStoryboard2WorkflowIdRef.current && workflow.workspace === "storyboard2")?.id,
     };
     if (projectSession) {
       workflowsRef.current = nextWorkflows;
       activeWorkflowIdRef.current = nextActiveId;
+      lastWorkflowIdRef.current = library.lastWorkflowId ?? "";
+      lastStoryboard2WorkflowIdRef.current = library.lastStoryboard2WorkflowId ?? "";
       setWorkflows(nextWorkflows);
       setActiveWorkflowId(nextActiveId);
       queueProjectWorkspaceSave(library, projectSession);
@@ -1841,6 +1963,8 @@ export default function Page() {
       }
       workflowsRef.current = nextWorkflows;
       activeWorkflowIdRef.current = nextActiveId;
+      lastWorkflowIdRef.current = library.lastWorkflowId ?? "";
+      lastStoryboard2WorkflowIdRef.current = library.lastStoryboard2WorkflowId ?? "";
       setWorkflows(nextWorkflows);
       setActiveWorkflowId(nextActiveId);
       lastSavedPayload.current = serialized;
@@ -1855,6 +1979,8 @@ export default function Page() {
     if (!next) return;
     cache.current.clear();
     activeWorkflowIdRef.current = next.id;
+    if (next.workspace === "storyboard2") lastStoryboard2WorkflowIdRef.current = next.id;
+    else lastWorkflowIdRef.current = next.id;
     setActiveWorkflowId(next.id);
     setWorkflowName(next.name);
     setNodes(next.nodes);
@@ -1865,6 +1991,539 @@ export default function Page() {
     setValidationIssues([]);
     setStorageStatus("Switched workflow");
     setStorageError("");
+  };
+
+  const openWorkspace = (view: ProjectWorkspaceView) => {
+    if (runInProgress.current) {
+      setStorageStatus("Wait for the current operation to finish before switching workspaces");
+      return;
+    }
+    if (!storageReady) return;
+    const active = workflowsRef.current.find((workflow) => workflow.id === activeWorkflowIdRef.current);
+    if (view === "storyboard2" && active?.workspace !== "storyboard2") {
+      const existing = workflowsRef.current.find((workflow) => workflow.id === lastStoryboard2WorkflowIdRef.current
+        && workflow.workspace === "storyboard2")
+        ?? workflowsRef.current.find((workflow) => workflow.workspace === "storyboard2");
+      if (existing) {
+        switchWorkflow(existing.id);
+        if (activeWorkflowIdRef.current !== existing.id) return;
+      } else {
+        if (!saveWorkflowLocally()) return;
+        const starter = createWorkflowNodes("storyboard2/script", registry, { x: 120, y: 80 });
+        const workflow: SavedWorkflow = {
+          id: crypto.randomUUID(), name: "Storyboard 2", ...starter, groups: [],
+          storyboard: createEmptyStoryboard(), updatedAt: Date.now(), workspace: "storyboard2",
+        };
+        if (!persistWorkflowList([...workflowsRef.current, workflow], workflow.id)) return;
+        cache.current.clear();
+        setWorkflowName(workflow.name);
+        setNodes(workflow.nodes);
+        setEdges(workflow.edges);
+        setGroups([]);
+        setStoryboard(workflow.storyboard);
+        setShowValidation(false);
+        setValidationIssues([]);
+      }
+    } else if (view !== "storyboard2" && active?.workspace === "storyboard2") {
+      const original = workflowsRef.current.find((workflow) => workflow.id === lastWorkflowIdRef.current && !workflow.workspace)
+        ?? workflowsRef.current.find((workflow) => !workflow.workspace);
+      if (!original) {
+        setStorageStatus("Unable to find the original workflow");
+        setStorageError("The original workflow is unavailable.");
+        return;
+      }
+      switchWorkflow(original.id);
+      if (activeWorkflowIdRef.current !== original.id) return;
+    }
+    setActiveView(view);
+  };
+
+  const analyzeStoryboardScript = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    const node = groupFlowRef.current?.getNodes().find((item) => item.id === nodeId);
+    const params = isRecord(node?.data.params) ? node.data.params : {};
+    const script = typeof params.script === "string" ? params.script : "";
+    if (!script.trim()) return;
+    if (!window.confirm("Send this script to Gemini via Atlas Cloud, or Google Gemini if Atlas fails? Provider charges may apply.")) return;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    const workflowId = activeWorkflowIdRef.current;
+    runInProgress.current = true;
+    setIsRunning(true);
+    abort.current = new AbortController();
+    patch(nodeId, { status: "running", log: "" });
+    try {
+      const response = await fetch("/api/storyboard/analyze-characters-cloud", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script }), signal: abort.current.signal,
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) throw new Error(isRecord(result) && typeof result.error === "string"
+        ? result.error : `Cloud character analysis failed (${response.status}).`);
+      const analysis = JSON.stringify(normalizeStoryboardCharacterAnalysis(result, script));
+      const provider = isRecord(result) && typeof result.provider === "string" ? result.provider : "Gemini";
+      const errors = isRecord(result) && Array.isArray(result.previousErrors)
+        ? result.previousErrors.filter((item): item is string => typeof item === "string") : [];
+      if (activeWorkflowIdRef.current !== workflowId
+        || (projectSessionRef.current?.sessionKey ?? "local") !== sessionKey) {
+        throw new Error("The project or workflow changed during analysis. Analyze the script again.");
+      }
+      setNodes((current) => current.map((item) => {
+        const currentParams = isRecord(item.data.params) ? item.data.params : {};
+        if (item.id !== nodeId || currentParams.script !== script) return item;
+        return {
+          ...item,
+          data: {
+            ...item.data,
+            params: { ...currentParams, analysis, provider: [...errors, `Analysis completed with ${provider}.`].join(" ") },
+            outputs: { script, characters: analysis },
+            status: "done", log: "",
+          },
+        };
+      }));
+      cache.current.clear();
+    } catch (caught) {
+      patch(nodeId, { status: "error", log: caught instanceof Error ? caught.message : "Character analysis failed." });
+    } finally {
+      abort.current = null;
+      runInProgress.current = false;
+      setIsRunning(false);
+    }
+  };
+
+  const generateStoryboard2Hero = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    let generated = false;
+    let started = false;
+    const workflowId = activeWorkflowIdRef.current;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    try {
+      const flow = groupFlowRef.current;
+      const node = flow?.getNode(nodeId);
+      if (!flow || node?.data.type !== "storyboard2/hero" || !isRecord(node.data.params)) {
+        throw new Error("Hero image node not found.");
+      }
+      const params = node.data.params;
+      const characters = connectedHeroCharacters(nodeId, flow.getNodes(), flow.getEdges());
+      const character = characters.find((item) => item.id === params.characterId);
+      if (!character) throw new Error("Select an approved character first.");
+      const model = HERO_MODELS.find((item) => item.id === params.model);
+      if (!model) throw new Error("Choose a supported hero image model.");
+      if (typeof params.aspectRatio !== "string" || !HERO_RATIOS.some((ratio) => ratio === params.aspectRatio)) {
+        throw new Error("Choose a supported hero aspect ratio.");
+      }
+      const aspectRatio = params.aspectRatio;
+      const style = params.style;
+      const prompt = buildHeroPrompt(character, style);
+      const snapshot = heroCharacterSnapshot(character);
+      if (!window.confirm(`Generate a hero for ${character.name} using ${model.label}? The character description and visual style will be sent to that provider and charges may apply.${params.candidateHero ? " This replaces the displayed candidate; the approved hero is kept." : ""}`)) return;
+      const checkTarget = () => {
+        const currentFlow = groupFlowRef.current;
+        const current = currentFlow?.getNode(nodeId);
+        if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+          || activeWorkflowIdRef.current !== workflowId || !currentFlow
+          || current?.data.type !== "storyboard2/hero" || !isRecord(current.data.params)
+          || current.data.params.characterId !== character.id || current.data.params.model !== model.id
+          || current.data.params.aspectRatio !== aspectRatio || current.data.params.style !== style) {
+          throw new Error("The project, workflow, or hero settings changed. Please generate again.");
+        }
+        const currentCharacter = connectedHeroCharacters(nodeId, currentFlow.getNodes(), currentFlow.getEdges())
+          .find((item) => item.id === character.id);
+        if (!currentCharacter || heroCharacterSnapshot(currentCharacter) !== snapshot) {
+          throw new Error("The character changed or lost approval while the image was generating.");
+        }
+      };
+      runInProgress.current = true;
+      started = true;
+      setIsRunning(true);
+      const controller = new AbortController();
+      abort.current = controller;
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, heroJob: null },
+          status: "running", log: "Generating hero image…" } } : item));
+      const definition = registry[model.nodeType];
+      if (!definition) throw new Error("The selected image provider is unavailable.");
+      const providerParams = model.nodeType === FLUX3_NODE_TYPE
+        ? { ...FLUX3_DEFAULTS, aspect_ratio: aspectRatio }
+        : { model: model.model, aspect_ratio: aspectRatio, num_images: 1 };
+      const result = await definition.execute({
+        inputs: { prompt }, params: providerParams, signal: controller.signal,
+        log: (message) => patch(nodeId, { status: "running", log: message }),
+        updateParams: (job) => setNodes((current) => current.map((item) => {
+          if (item.id !== nodeId || !isRecord(item.data.params)) return item;
+          const previous = isRecord(item.data.params.heroJob) ? item.data.params.heroJob : {};
+          return { ...item, data: { ...item.data, params: { ...item.data.params, heroJob: { ...previous, ...job } } } };
+        })),
+      });
+      generated = true;
+      controller.signal.throwIfAborted();
+      checkTarget();
+      if (typeof result.image !== "string" || !result.image) throw new Error("The image provider did not return an image.");
+      patch(nodeId, { status: "running", log: "Saving hero image…" });
+      const blob = await resolveMediaBlob(result.image, controller.signal);
+      const { type, extension } = mediaFileType(blob, result.image);
+      if (!["image/png", "image/jpeg", "image/webp"].includes(type) || blob.size <= 0 || blob.size > 20 * 1024 * 1024) {
+        throw new Error("Hero images must be PNG, JPEG, or WebP files of 20 MB or less.");
+      }
+      const file = new File([blob], `hero-${character.id}.${extension}`, { type });
+      const dataUrl = await storyboardImageDataUrl(file);
+      const response = await fetch(dataUrl);
+      if (!response.ok) throw new Error("Could not prepare the generated hero image.");
+      const normalized = await response.blob();
+      const metadata = await inspectImageDataUrlMetadata(dataUrl);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const assetId = await saveCharacterReferenceAsset(new File([normalized], file.name, { type: normalized.type }), metadata);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const candidateHero = { assetId, characterSnapshot: snapshot, model: model.id, createdAt: Date.now() };
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, candidateHero },
+          outputs: {}, status: "done", log: "" } }
+        : item));
+      cache.current.clear();
+    } catch (caught) {
+      const reason = (caught instanceof Error ? caught.message : "Could not generate the hero image.")
+        .replace("Use Resume checking on the node.", "Check Atlas using the job ID before retrying.")
+        .replace("use Resume checking.", "check Atlas using the job ID before retrying.");
+      const message = generated ? `The image was generated but could not be saved: ${reason}` : reason;
+      if (activeWorkflowIdRef.current === workflowId && groupFlowRef.current?.getNode(nodeId)) {
+        patch(nodeId, { status: "error", log: message });
+      } else {
+        setStorageStatus("Unable to save hero image");
+        setStorageError(message);
+      }
+    } finally {
+      if (started) {
+        abort.current = null;
+        runInProgress.current = false;
+        setIsRunning(false);
+      }
+    }
+  };
+
+  const generateStoryboard2Sheet = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    let generated = false;
+    let started = false;
+    const workflowId = activeWorkflowIdRef.current;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    try {
+      const flow = groupFlowRef.current;
+      const node = flow?.getNode(nodeId);
+      if (!flow || node?.data.type !== "storyboard2/reference-sheet" || !isRecord(node.data.params)) {
+        throw new Error("Reference sheet node not found.");
+      }
+      const params = node.data.params;
+      const source = connectedSheetSource(nodeId, flow.getNodes(), flow.getEdges());
+      const model = SHEET_MODELS.find((item) => item.id === params.model);
+      if (!model) throw new Error("Choose a supported reference-conditioned image model.");
+      if (typeof params.aspectRatio !== "string" || !HERO_RATIOS.some((ratio) => ratio === params.aspectRatio)) {
+        throw new Error("Choose a supported reference sheet aspect ratio.");
+      }
+      const aspectRatio = params.aspectRatio;
+      const prompt = buildReferenceSheetPrompt(source.character);
+      const snapshot = heroCharacterSnapshot(source.character);
+      if (!window.confirm(`Generate a reference sheet for ${source.character.name} using ${model.label}? The approved hero image and character description will be sent to that provider and charges may apply.${params.candidateSheet ? " This replaces the displayed candidate; the approved sheet is kept." : ""}`)) return;
+      const checkTarget = () => {
+        const currentFlow = groupFlowRef.current;
+        const current = currentFlow?.getNode(nodeId);
+        if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+          || activeWorkflowIdRef.current !== workflowId || !currentFlow
+          || current?.data.type !== "storyboard2/reference-sheet" || !isRecord(current.data.params)
+          || current.data.params.model !== model.id || current.data.params.aspectRatio !== aspectRatio) {
+          throw new Error("The project, workflow, or reference sheet settings changed. Please generate again.");
+        }
+        const latest = connectedSheetSource(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
+        if (latest.heroNodeId !== source.heroNodeId || latest.asset.assetId !== source.asset.assetId
+          || heroCharacterSnapshot(latest.character) !== snapshot) {
+          throw new Error("The hero or character changed while the reference sheet was generating.");
+        }
+      };
+      runInProgress.current = true;
+      started = true;
+      setIsRunning(true);
+      const controller = new AbortController();
+      abort.current = controller;
+      patch(nodeId, { status: "running", log: "Loading approved hero image…" });
+      const file = await loadCharacterReferenceFile(source.asset.assetId, projectSessionRef.current);
+      const heroImage = await storyboardReferenceImageDataUrl(file);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const definition = registry[model.nodeType];
+      if (!definition) throw new Error("The selected image provider is unavailable.");
+      const result = await definition.execute({
+        inputs: { prompt, image1: heroImage },
+        params: { model: model.model, aspect_ratio: aspectRatio, num_images: 1 },
+        signal: controller.signal,
+        log: (message) => patch(nodeId, { status: "running", log: message }),
+      });
+      generated = true;
+      controller.signal.throwIfAborted();
+      checkTarget();
+      if (typeof result.image !== "string" || !result.image) throw new Error("The image provider did not return an image.");
+      patch(nodeId, { status: "running", log: "Saving reference sheet…" });
+      const blob = await resolveMediaBlob(result.image, controller.signal);
+      const { type, extension } = mediaFileType(blob, result.image);
+      if (!["image/png", "image/jpeg", "image/webp"].includes(type) || blob.size <= 0 || blob.size > 20 * 1024 * 1024) {
+        throw new Error("Reference sheets must be PNG, JPEG, or WebP files of 20 MB or less.");
+      }
+      const output = new File([blob], `reference-sheet-${source.character.id}.${extension}`, { type });
+      const dataUrl = await storyboardImageDataUrl(output);
+      const response = await fetch(dataUrl);
+      if (!response.ok) throw new Error("Could not prepare the generated reference sheet.");
+      const normalized = await response.blob();
+      const metadata = await inspectImageDataUrlMetadata(dataUrl);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const assetId = await saveCharacterReferenceAsset(new File([normalized], output.name, { type: normalized.type }), metadata);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const candidateSheet = { assetId, heroAssetId: source.asset.assetId,
+        characterSnapshot: snapshot, model: model.id, createdAt: Date.now() };
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, candidateSheet },
+          outputs: {}, status: "done", log: "" } }
+        : item));
+      cache.current.clear();
+    } catch (caught) {
+      const reason = caught instanceof Error ? caught.message : "Could not generate the reference sheet.";
+      const message = generated ? `The image was generated but could not be saved: ${reason}` : reason;
+      if (activeWorkflowIdRef.current === workflowId && groupFlowRef.current?.getNode(nodeId)) {
+        patch(nodeId, { status: "error", log: message });
+      } else {
+        setStorageStatus("Unable to save reference sheet");
+        setStorageError(message);
+      }
+    } finally {
+      if (started) {
+        abort.current = null;
+        runInProgress.current = false;
+        setIsRunning(false);
+      }
+    }
+  };
+
+  const generateStoryboard2Turnaround = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    let generated = false;
+    let started = false;
+    const workflowId = activeWorkflowIdRef.current;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    try {
+      const flow = groupFlowRef.current;
+      const node = flow?.getNode(nodeId);
+      if (!flow || node?.data.type !== "storyboard2/turnaround" || !isRecord(node.data.params)) {
+        throw new Error("Turnaround node not found.");
+      }
+      const params = node.data.params;
+      const source = connectedTurnaroundSource(nodeId, flow.getNodes(), flow.getEdges());
+      const model = SHEET_MODELS.find((item) => item.id === params.model);
+      if (!model) throw new Error("Choose a supported reference-conditioned image model.");
+      if (typeof params.aspectRatio !== "string" || !HERO_RATIOS.some((ratio) => ratio === params.aspectRatio)) {
+        throw new Error("Choose a supported turnaround aspect ratio.");
+      }
+      const aspectRatio = params.aspectRatio;
+      const view = turnaroundView(params.view);
+      const previousCandidate = turnaroundAssetForView(params.candidateViews, view);
+      const prompt = buildTurnaroundPrompt(source.character, view);
+      const snapshot = heroCharacterSnapshot(source.character);
+      if (!window.confirm(`Generate the ${view} turnaround view for ${source.character.name} using ${model.label}? The approved hero, reference sheet and character description will be sent to that provider and charges may apply.${previousCandidate ? " This replaces this view's displayed candidate; approved views are kept." : ""}`)) return;
+      const checkTarget = () => {
+        const currentFlow = groupFlowRef.current;
+        const current = currentFlow?.getNode(nodeId);
+        if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+          || activeWorkflowIdRef.current !== workflowId || !currentFlow
+          || current?.data.type !== "storyboard2/turnaround" || !isRecord(current.data.params)
+          || current.data.params.model !== model.id || current.data.params.aspectRatio !== aspectRatio
+          || current.data.params.view !== view) {
+          throw new Error("The project, workflow, or turnaround settings changed. Please generate again.");
+        }
+        const latest = connectedTurnaroundSource(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
+        if (latest.sheetNodeId !== source.sheetNodeId || latest.heroNodeId !== source.heroNodeId
+          || latest.asset.assetId !== source.asset.assetId || latest.sheet.assetId !== source.sheet.assetId
+          || heroCharacterSnapshot(latest.character) !== snapshot) {
+          throw new Error("The hero, reference sheet or character changed while the turnaround was generating.");
+        }
+      };
+      runInProgress.current = true;
+      started = true;
+      setIsRunning(true);
+      const controller = new AbortController();
+      abort.current = controller;
+      patch(nodeId, { status: "running", log: "Loading approved character references…" });
+      const [heroFile, sheetFile] = await Promise.all([
+        loadCharacterReferenceFile(source.asset.assetId, projectSessionRef.current),
+        loadCharacterReferenceFile(source.sheet.assetId, projectSessionRef.current),
+      ]);
+      const [heroImage, sheetImage] = await Promise.all([
+        storyboardReferenceImageDataUrl(heroFile), storyboardReferenceImageDataUrl(sheetFile),
+      ]);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const definition = registry[model.nodeType];
+      if (!definition) throw new Error("The selected image provider is unavailable.");
+      const result = await definition.execute({
+        inputs: { prompt, image1: heroImage, image2: sheetImage },
+        params: { model: model.model, aspect_ratio: aspectRatio, num_images: 1 },
+        signal: controller.signal,
+        log: (message) => patch(nodeId, { status: "running", log: message }),
+      });
+      generated = true;
+      controller.signal.throwIfAborted();
+      checkTarget();
+      if (typeof result.image !== "string" || !result.image) throw new Error("The image provider did not return an image.");
+      patch(nodeId, { status: "running", log: "Saving turnaround view…" });
+      const blob = await resolveMediaBlob(result.image, controller.signal);
+      const { type, extension } = mediaFileType(blob, result.image);
+      if (!["image/png", "image/jpeg", "image/webp"].includes(type) || blob.size <= 0 || blob.size > 20 * 1024 * 1024) {
+        throw new Error("Turnaround images must be PNG, JPEG, or WebP files of 20 MB or less.");
+      }
+      const output = new File([blob], `turnaround-${view}-${source.character.id}.${extension}`, { type });
+      const dataUrl = await storyboardImageDataUrl(output);
+      const response = await fetch(dataUrl);
+      if (!response.ok) throw new Error("Could not prepare the generated turnaround image.");
+      const normalized = await response.blob();
+      const metadata = await inspectImageDataUrlMetadata(dataUrl);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const assetId = await saveCharacterReferenceAsset(new File([normalized], output.name, { type: normalized.type }), metadata);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const candidate = { assetId, heroAssetId: source.asset.assetId, sheetAssetId: source.sheet.assetId,
+        characterSnapshot: snapshot, view, model: model.id, createdAt: Date.now() };
+      setNodes((current) => current.map((item) => {
+        if (item.id !== nodeId || !isRecord(item.data.params)) return item;
+        const views = isRecord(item.data.params.candidateViews) ? item.data.params.candidateViews : {};
+        return { ...item, data: { ...item.data, params: { ...item.data.params, candidateViews: { ...views, [view]: candidate } },
+          outputs: {}, status: "done", log: "" } };
+      }));
+      cache.current.clear();
+    } catch (caught) {
+      const reason = caught instanceof Error ? caught.message : "Could not generate the turnaround image.";
+      const message = generated ? `The image was generated but could not be saved: ${reason}` : reason;
+      if (activeWorkflowIdRef.current === workflowId && groupFlowRef.current?.getNode(nodeId)) {
+        patch(nodeId, { status: "error", log: message });
+      } else {
+        setStorageStatus("Unable to save turnaround image");
+        setStorageError(message);
+      }
+    } finally {
+      if (started) {
+        abort.current = null;
+        runInProgress.current = false;
+        setIsRunning(false);
+      }
+    }
+  };
+
+  const createCharacterSheetWorkflow = (characterId: string) => {
+    try {
+      if (runInProgress.current) throw new Error("Wait for the current workflow to finish first.");
+      const character = projectCharactersRef.current.find((item) => item.id === characterId);
+      if (!character) throw new Error("Save this character to the project before creating a workflow.");
+      const sourceId = activeWorkflowIdRef.current;
+      const graph = createCharacterSheetWorkflowNodes(
+        registry, buildStoryboardCharacterSheetPrompt(character, storyboard.styleBible), character.id, sourceId,
+      );
+      if (!saveWorkflowLocally()) throw new Error("Could not save the source storyboard.");
+      const workflow: SavedWorkflow = {
+        id: crypto.randomUUID(),
+        name: `Character sheet - ${character.name}`.slice(0, 80),
+        nodes: graph.nodes,
+        edges: graph.edges,
+        groups: [],
+        storyboard: createEmptyStoryboard(),
+        updatedAt: Date.now(),
+      };
+      if (!persistWorkflowList([...workflowsRef.current, workflow], workflow.id)) {
+        throw new Error("Could not save the character sheet workflow.");
+      }
+      cache.current.clear();
+      setWorkflowName(workflow.name);
+      setNodes(workflow.nodes);
+      setEdges(workflow.edges);
+      setGroups([]);
+      setStoryboard(workflow.storyboard);
+      setShowValidation(false);
+      setValidationIssues([]);
+      setActiveView("workflow");
+      setStorageStatus("Character sheet workflow created. Nano Banana requires a Gemini API key.");
+      setStorageError("");
+    } catch (caught) {
+      setStorageError(caught instanceof Error ? caught.message : "Could not create the character sheet workflow.");
+      setStorageStatus("Unable to create character sheet workflow");
+    }
+  };
+
+  const sendCharacterSheet = async (nodeId: string, sourceUrl: string) => {
+    if (activeView === "storyboard2") throw new Error("Storyboard 2 characters are separate from the original Storyboard.");
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    const currentWorkflowId = activeWorkflowIdRef.current;
+    const node = groupFlowRef.current?.getNodes().find((item) => item.id === nodeId);
+    const { character, storyboardWorkflowId: sourceId } = resolveCharacterSheetTarget(
+      node?.data.characterSheetTarget, workflowsRef.current, projectCharactersRef.current,
+    );
+    const characterId = character.id;
+    if (sourceId === currentWorkflowId) throw new Error("The source storyboard cannot be the character sheet workflow.");
+    if (runInProgress.current) throw new Error("Wait for the workflow to finish before sending the sheet.");
+    if (characterReviewDirty.current) throw new Error("Save your character review in Storyboard before sending this sheet.");
+    if (character.referenceImageMediaAssetId && !window.confirm(
+      `Replace ${character.name}'s existing ${character.referenceImageApproved ? "approved " : ""}reference? The new sheet will require approval.`,
+    )) return;
+    const checkTarget = () => {
+      const current = projectCharactersRef.current.find((item) => item.id === characterId);
+      const currentNode = groupFlowRef.current?.getNodes().find((item) => item.id === nodeId);
+      const currentTarget = currentNode?.data.characterSheetTarget;
+      if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+        || activeWorkflowIdRef.current !== currentWorkflowId
+        || !isRecord(currentTarget) || currentTarget.characterId !== characterId
+        || currentTarget.storyboardWorkflowId !== sourceId
+        || !isRecord(currentNode?.data.outputs) || currentNode.data.outputs.media !== sourceUrl
+        || !workflowsRef.current.some((item) => item.id === sourceId)
+        || !current || current.referenceImageMediaAssetId !== character.referenceImageMediaAssetId
+        || current.referenceImageApproved !== character.referenceImageApproved
+        || current.visualDescription !== character.visualDescription
+        || characterReviewDirty.current || runInProgress.current) {
+        throw new Error("The project, workflow, or character changed while sending the sheet. Please try again.");
+      }
+    };
+    const blob = await resolveMediaBlob(sourceUrl);
+    const { type, extension } = mediaFileType(blob, sourceUrl);
+    if (!["image/png", "image/jpeg", "image/webp"].includes(type) || blob.size <= 0 || blob.size > 20 * 1024 * 1024) {
+      throw new Error("Character sheets must be PNG, JPEG, or WebP images of 20 MB or less.");
+    }
+    const image = new File([blob], `character-sheet.${extension}`, { type });
+    const dataUrl = await storyboardImageDataUrl(image);
+    const response = await fetch(dataUrl);
+    if (!response.ok) throw new Error("Could not prepare the character sheet.");
+    const normalized = await response.blob();
+    const metadata = await inspectImageDataUrlMetadata(dataUrl);
+    checkTarget();
+    const assetId = await saveCharacterReferenceAsset(new File([normalized], image.name, { type: normalized.type }), metadata);
+    checkTarget();
+    if (!saveWorkflowLocallyRef.current()) throw new Error("Could not save the character sheet workflow.");
+    const previousCharacters = projectCharactersRef.current;
+    const updatedCharacters = previousCharacters.map((item) => item.id === characterId
+      ? characterWithUnapprovedSheet(item, assetId) : item);
+    projectCharactersRef.current = updatedCharacters;
+    const source = workflowsRef.current.find((item) => item.id === sourceId);
+    if (!source || !persistWorkflowList(workflowsRef.current, sourceId)) {
+      projectCharactersRef.current = previousCharacters;
+      throw new Error("Could not save the character reference to the project.");
+    }
+    setProjectCharacters(updatedCharacters);
+    cache.current.clear();
+    setWorkflowName(source.name);
+    setNodes(source.nodes);
+    setEdges(source.edges);
+    setGroups(source.groups);
+    setStoryboard(source.storyboard);
+    setShowValidation(false);
+    setValidationIssues([]);
+    setCharacterSheetReturnKey((value) => value + 1);
+    setActiveView("storyboard");
+    setStorageError("");
+    setStorageStatus("Character sheet sent to Storyboard; review and approve it.");
   };
 
   const saveStoryboardGeneratedTake = async (
@@ -2029,20 +2688,24 @@ export default function Page() {
 
   const createWorkflow = () => {
     if (!saveWorkflowLocally()) return;
+    const isStoryboard2 = activeView === "storyboard2";
+    const starter = isStoryboard2
+      ? createWorkflowNodes("storyboard2/script", registry, { x: 120, y: 80 })
+      : { nodes: [], edges: [] };
     const workflow: SavedWorkflow = {
       id: crypto.randomUUID(),
-      name: DEFAULT_WORKFLOW_NAME,
-      nodes: [],
-      edges: [],
+      name: isStoryboard2 ? "Storyboard 2" : DEFAULT_WORKFLOW_NAME,
+      ...starter,
       groups: [],
       storyboard: createEmptyStoryboard(),
       updatedAt: Date.now(),
+      ...(isStoryboard2 ? { workspace: "storyboard2" as const } : {}),
     };
     const next = [...workflowsRef.current, workflow];
     if (!persistWorkflowList(next, workflow.id)) return;
     setWorkflowName(workflow.name);
-    setNodes([]);
-    setEdges([]);
+    setNodes(workflow.nodes);
+    setEdges(workflow.edges);
     setGroups([]);
     setStoryboard(workflow.storyboard);
     setShowValidation(false);
@@ -2053,12 +2716,15 @@ export default function Page() {
   };
 
   const deleteWorkflow = () => {
-    if (workflowsRef.current.length <= 1) return;
+    const inWorkspace = workflowsRef.current.filter((item) =>
+      (item.workspace === "storyboard2") === (activeView === "storyboard2"));
+    if (inWorkspace.length <= 1) return;
     const current = workflowsRef.current.find((workflow) => workflow.id === activeWorkflowIdRef.current);
     if (!window.confirm(`Delete "${current?.name ?? DEFAULT_WORKFLOW_NAME}"? This cannot be undone.`)) return;
     if (!saveWorkflowLocally()) return;
     const next = workflowsRef.current.filter((workflow) => workflow.id !== activeWorkflowIdRef.current);
-    const active = next[0];
+    const active = next.find((item) => (item.workspace === "storyboard2") === (activeView === "storyboard2"));
+    if (!active) return;
     if (!persistWorkflowList(next, active.id)) return;
     setWorkflowName(active.name);
     setNodes(active.nodes);
@@ -2105,7 +2771,7 @@ export default function Page() {
       if (!saveWorkflowLocally()) return;
       const importedCharacters = imported.storyboard.characters ?? [];
       const nextProjectCharacters = [...projectCharactersRef.current];
-      for (const candidate of importedCharacters) {
+      for (const candidate of activeView === "storyboard2" ? [] : importedCharacters) {
         const existing = nextProjectCharacters.find((character) =>
           character.id === candidate.id
           || character.name.toLocaleLowerCase() === candidate.name.toLocaleLowerCase());
@@ -2132,6 +2798,7 @@ export default function Page() {
           }))
           : imported.nodes,
         updatedAt: Date.now(),
+        ...(activeView === "storyboard2" ? { workspace: "storyboard2" as const } : {}),
       };
       const next = [...workflowsRef.current, workflow];
       if (!persistWorkflowList(next, workflow.id)) return;
@@ -2226,12 +2893,13 @@ export default function Page() {
         </div>
         <div className="ff-workflow-name">
           <nav className="ff-mode-tabs" aria-label="App workspace">
-            <button type="button" aria-pressed={activeView === "storyboard"} onClick={() => setActiveView("storyboard")}>Storyboard</button>
-            <button type="button" aria-pressed={activeView === "workflow"} onClick={() => setActiveView("workflow")}>Workflow</button>
-            <button type="button" aria-pressed={activeView === "editor"} onClick={() => setActiveView("editor")}>Video editor</button>
-            <button type="button" aria-pressed={activeView === "compositor"} onClick={() => setActiveView("compositor")}>Compositor</button>
+            <button type="button" disabled={isRunning} aria-pressed={activeView === "storyboard"} onClick={() => openWorkspace("storyboard")}>Storyboard</button>
+            <button type="button" disabled={isRunning} aria-pressed={activeView === "storyboard2"} onClick={() => openWorkspace("storyboard2")}>Storyboard 2</button>
+            <button type="button" disabled={isRunning} aria-pressed={activeView === "workflow"} onClick={() => openWorkspace("workflow")}>Workflow</button>
+            <button type="button" disabled={isRunning} aria-pressed={activeView === "editor"} onClick={() => openWorkspace("editor")}>Video editor</button>
+            <button type="button" disabled={isRunning} aria-pressed={activeView === "compositor"} onClick={() => openWorkspace("compositor")}>Compositor</button>
           </nav>
-          {activeView === "workflow" ? (
+          {activeView === "workflow" || activeView === "storyboard2" ? (
             <>
               <span className="ff-workflow-indicator" />
               <select
@@ -2241,7 +2909,7 @@ export default function Page() {
                 onChange={(event) => switchWorkflow(event.target.value)}
                 disabled={isRunning || workflows.length === 0}
               >
-                {workflows.map((workflow) => (
+                {workflows.filter((workflow) => (workflow.workspace === "storyboard2") === (activeView === "storyboard2")).map((workflow) => (
                   <option key={workflow.id} value={workflow.id}>{workflow.name}</option>
                 ))}
               </select>
@@ -2274,11 +2942,22 @@ export default function Page() {
             promptContext={ollamaPromptContext}
             storyboardContext={ollamaStoryboardContext}
             workflowContext={ollamaWorkflowContext}
+            characters={projectCharacters}
             onApplyPrompt={applyOllamaPrompt}
             onApplyStoryboardShot={applyOllamaStoryboardShot}
             onEndPromptHelp={endPromptHelp}
-            onClearStoryboard={clearStoryboard}
+            onClearStoryboard={() => {
+              if (activeView === "storyboard2") {
+                window.alert("Storyboard 2 is separate. Use Clear in the original Storyboard to clear it.");
+                return;
+              }
+              clearStoryboard();
+            }}
             onApplyStoryboard={(generatedStoryboard) => {
+            if (activeView === "storyboard2") {
+              window.alert("Ollama storyboard responses apply to the original Storyboard, not Storyboard 2.");
+              return false;
+            }
             const shotCount = generatedStoryboard.scenes.reduce((count, scene) => count + scene.shots.length, 0);
             if (storyboard.scenes.length > 0
               && !window.confirm(`Replace all current scenes and shots with the ${shotCount}-shot Ollama storyboard?`)) {
@@ -2299,10 +2978,10 @@ export default function Page() {
               API keys
             </button>
           )}
-          {activeView === "workflow" ? (
+          {activeView === "workflow" || activeView === "storyboard2" ? (
             <>
           <button className="ff-toolbar-button" onClick={createWorkflow} disabled={!storageReady || isRunning}>New</button>
-          <button className="ff-toolbar-button" onClick={deleteWorkflow} disabled={!storageReady || isRunning || workflows.length <= 1}>Delete</button>
+          <button className="ff-toolbar-button" onClick={deleteWorkflow} disabled={!storageReady || isRunning || workflows.filter((workflow) => (workflow.workspace === "storyboard2") === (activeView === "storyboard2")).length <= 1}>Delete</button>
           <button className="ff-toolbar-button" onClick={autoLayout} disabled={!storageReady || isRunning || nodes.length === 0} title="Arrange connected nodes and group workflows">Auto layout</button>
           <button className="ff-toolbar-button" onClick={clearCanvas} disabled={!storageReady || isRunning}>Clear</button>
           <button className="ff-toolbar-button" onClick={() => saveWorkflowLocally(true)} disabled={!storageReady}>Save</button>
@@ -2442,7 +3121,7 @@ export default function Page() {
         </div>
       </header>
 
-      <div className={`ff-workflow-workspace${activeView === "workflow" ? "" : " ff-workspace-hidden"}`}>
+      <div className={`ff-workflow-workspace${activeView === "storyboard2" ? " ff-storyboard2-workspace" : ""}${activeView === "workflow" || activeView === "storyboard2" ? "" : " ff-workspace-hidden"}`}>
       <aside className="ff-library">
         <div className="ff-library-heading">
           <span className="ff-overline">WORKFLOW BUILDER</span>
@@ -2537,6 +3216,31 @@ export default function Page() {
             <details className="ff-utility-group" key={group.title} open={group.title === "Inputs"}>
               <summary>{group.title}<span aria-hidden="true">⌄</span></summary>
               <div className="ff-utility-items">
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/script")}>
+                    <span>Script and characters</span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/character-review")}>
+                    <span>Character review<small>Connect both script outputs to review a cast</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/hero")}>
+                    <span>Hero image<small>Connect an approved character review</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/reference-sheet")}>
+                    <span>Character reference sheet<small>Connect an approved hero image</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/turnaround")}>
+                    <span>Character turnaround<small>Connect an approved reference sheet</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
                 {group.title === "VFX" && (
                   <button className="ff-utility-node" onClick={addVfxRelightWorkflow}>
                     <span>Build VFX relighting workflow<small>Video → frame → lighting reference → refined video</small></span>
@@ -2569,8 +3273,16 @@ export default function Page() {
           runNode,
           isRunning,
           lowSettingsNodeIds,
-          openEditor: () => setActiveView("editor"),
+          openEditor: () => openWorkspace("editor"),
           openPromptChat,
+          sendCharacterSheet,
+          analyzeStoryboardScript: (nodeId) => { void analyzeStoryboardScript(nodeId); },
+          generateStoryboard2Hero,
+          generateStoryboard2Sheet,
+          generateStoryboard2Turnaround,
+          loadStoryboard2Hero,
+          projectKey: projectSession?.sessionKey ?? "local",
+          vertical: activeView === "storyboard2",
         }}>
         <ReactFlow
           nodes={nodes} edges={edges} nodeTypes={nodeTypes}
@@ -2633,7 +3345,7 @@ export default function Page() {
           minZoom={0.5} zoomOnScroll deleteKeyCode={["Backspace", "Delete"]}
         >
           <Background gap={28} size={1} />
-          <CanvasGroups key={activeWorkflowId} groups={groups} setGroups={setGroups} canvasRef={groupCanvasRef} active={activeView === "workflow"} />
+          <CanvasGroups key={activeWorkflowId} groups={groups} setGroups={setGroups} canvasRef={groupCanvasRef} active={activeView === "workflow" || activeView === "storyboard2"} />
           <Controls />
           <MiniMap pannable zoomable />
           {nodes.length === 0 && groups.length === 0 && (
@@ -2723,9 +3435,13 @@ export default function Page() {
         firstLastFrameModelOptions={storyboardFirstLastFrameModelOptions}
         hidden={activeView !== "storyboard"}
         clearKey={storyboardClearKey}
+        characterSheetReturnKey={characterSheetReturnKey}
+        onCharacterReviewDirtyChange={onCharacterReviewDirtyChange}
+        onCreateCharacterSheetWorkflow={createCharacterSheetWorkflow}
         onAddCharacterReferenceToWorkflow={addCharacterReferenceToWorkflow}
         saveError={storageStatus === "Unable to save workflow"
-          || storageStatus === "Unable to save project workflows" ? storageError : ""}
+          || storageStatus === "Unable to save project workflows"
+          || storageStatus === "Unable to create character sheet workflow" ? storageError : ""}
         autoSaveError={storageStatus === "Unable to save generated video locally" ? storageError : ""}
       />
       <ExampleDragPreview preview={exampleDrag.preview} />

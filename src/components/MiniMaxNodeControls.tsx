@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Handle, Position, useEdges, useNodes, useReactFlow, useUpdateNodeInternals } from "@xyflow/react";
+import { Handle, useEdges, useNodes, useReactFlow, useUpdateNodeInternals } from "@xyflow/react";
 import { PORT_COLORS } from "@/lib/registry";
+import { useWorkflowInputPort } from "@/components/WorkflowPortContext";
 import { usePlayableVideo } from "@/lib/use-playable-video";
 import {
   buildMiniMaxRequest,
@@ -137,14 +138,15 @@ function MiniMaxInputPort({
   disabled?: boolean;
   title?: string;
 }) {
+  const port = useWorkflowInputPort(id);
   return (
     <div className="ff-port ff-in ff-minimax-port" title={title}>
       <Handle
         type="target"
-        position={Position.Left}
+        position={port.position}
         id={id}
         isConnectable={!disabled}
-        style={{ background: PORT_COLORS[type], opacity: disabled ? 0.4 : 1 }}
+        style={{ background: PORT_COLORS[type], opacity: disabled ? 0.4 : 1, ...(port.left ? { left: port.left } : {}) }}
       />
       {label}
     </div>

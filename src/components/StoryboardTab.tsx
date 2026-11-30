@@ -270,6 +270,7 @@ function CharacterReferenceEditor({
   onSaveAsset,
   onBusyChange,
   onAddToWorkflow,
+  onCreateSheetWorkflow,
   onUpdate,
 }: {
   character: StoryboardCharacterDraft;
@@ -280,6 +281,7 @@ function CharacterReferenceEditor({
   onSaveAsset: (file: File, metadata: MediaAssetMetadata) => Promise<string>;
   onBusyChange: (key: string, busy: boolean) => void;
   onAddToWorkflow?: (characterId: string) => void;
+  onCreateSheetWorkflow?: () => void;
   onUpdate: (patch: Partial<StoryboardCharacterDraft>) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -369,6 +371,12 @@ function CharacterReferenceEditor({
         </>
       )}
       <div className="storyboard-character-reference-actions">
+        <button type="button" className="storyboard-secondary-action"
+          disabled={busy || !character.name.trim() || !character.visualDescription.trim() || !onCreateSheetWorkflow}
+          title={onCreateSheetWorkflow ? "Create a Nano Banana workflow for this character" : "Save the cast to the project first"}
+          onClick={onCreateSheetWorkflow}>
+          Create sheet in Workflow
+        </button>
         <label className="storyboard-character-upload">
           {imageAssetId ? "Replace image" : "Upload reference"}
           <input type="file" accept="image/png,image/jpeg,image/webp"
@@ -491,6 +499,9 @@ export default function StoryboardTab({
   onCharactersChange,
   onSaveCharacterReference,
   onAddCharacterReferenceToWorkflow,
+  onCreateCharacterSheetWorkflow,
+  onCharacterReviewDirtyChange,
+  characterSheetReturnKey,
   onSendFrame,
   onOpenWorkflow,
   onSaveTake,
@@ -510,6 +521,9 @@ export default function StoryboardTab({
   onCharactersChange: (value: StoryboardCharacter[]) => void;
   onSaveCharacterReference: (file: File, metadata: MediaAssetMetadata) => Promise<string>;
   onAddCharacterReferenceToWorkflow: (characterId: string) => void;
+  onCreateCharacterSheetWorkflow: (characterId: string) => void;
+  onCharacterReviewDirtyChange: (dirty: boolean) => void;
+  characterSheetReturnKey: number;
   onSendFrame: (
     sceneId: string,
     shotId: string,
@@ -540,12 +554,23 @@ export default function StoryboardTab({
   const [loadingCharacterAnalysisModels, setLoadingCharacterAnalysisModels] = useState(false);
   const [characterAnalysisModelError, setCharacterAnalysisModelError] = useState("");
   const [characterAnalysisError, setCharacterAnalysisError] = useState("");
+  const [characterAnalysisCloudError, setCharacterAnalysisCloudError] = useState("");
+  const [characterAnalysisProvider, setCharacterAnalysisProvider] = useState("");
   const [characterAnalysisCandidates, setCharacterAnalysisCandidates] = useState<StoryboardCharacter[]>([]);
   const [savingCharacterReferenceIds, setSavingCharacterReferenceIds] = useState<Set<string>>(() => new Set());
   const [characterAnalysisRun, setCharacterAnalysisRun] = useState(false);
   const [characterAnalysisSourceScript, setCharacterAnalysisSourceScript] = useState("");
   const [analyzingCharacters, setAnalyzingCharacters] = useState(false);
+  const [analyzingCharactersCloud, setAnalyzingCharactersCloud] = useState(false);
   const [characterAnalysisSaved, setCharacterAnalysisSaved] = useState(false);
+  useEffect(() => {
+    onCharacterReviewDirtyChange(characterAnalysisRun && !characterAnalysisSaved);
+  }, [characterAnalysisRun, characterAnalysisSaved, onCharacterReviewDirtyChange]);
+  useEffect(() => {
+    if (!characterSheetReturnKey) return;
+    setCharacterAnalysisRun(false);
+    setCharacterAnalysisSaved(false);
+  }, [characterSheetReturnKey]);
   const topviewStoryboardRequest = useRef<{ fingerprint: string; idempotencyKey: string } | null>(null);
   const [topviewReconciliationRequired, setTopviewReconciliationRequired] = useState(false);
   const [topviewGuardLoaded, setTopviewGuardLoaded] = useState(false);
@@ -580,6 +605,8 @@ export default function StoryboardTab({
     setCharacterAnalysisSourceScript("");
     setCharacterAnalysisSaved(false);
     setCharacterAnalysisError("");
+    setCharacterAnalysisCloudError("");
+    setCharacterAnalysisProvider("");
     setFrameBatchProgress("");
     topviewStoryboardRequest.current = null;
   }, [clearKey]);
@@ -663,12 +690,14 @@ export default function StoryboardTab({
   }, [hidden, loadCharacterAnalysisModels]);
 
   const analyzeCharacters = async () => {
-    if (!scriptText.trim() || !characterAnalysisModel || analyzingCharacters
+    if (!scriptText.trim() || !characterAnalysisModel || analyzingCharacters || analyzingCharactersCloud
       || savingCharacterReferenceIds.size > 0) return;
     if (characterAnalysisCandidates.length
       && !window.confirm("Replace the current unsaved character review with a new analysis?")) return;
     setAnalyzingCharacters(true);
     setCharacterAnalysisError("");
+    setCharacterAnalysisCloudError("");
+    setCharacterAnalysisProvider("");
     setCharacterAnalysisSaved(false);
     try {
       const response = await fetch("/api/storyboard/analyze-characters", {
@@ -693,6 +722,51 @@ export default function StoryboardTab({
         : "Could not analyze characters with local Ollama.");
     } finally {
       setAnalyzingCharacters(false);
+    }
+  };
+
+  const analyzeCharactersCloud = async () => {
+    if (!scriptText.trim() || analyzingCharactersCloud || analyzingCharacters || savingCharacterReferenceIds.size > 0) return;
+    if (characterAnalysisCandidates.length
+      && !window.confirm("Replace the current unsaved character review with a new cloud analysis?")) return;
+    setAnalyzingCharactersCloud(true);
+    setCharacterAnalysisCloudError("");
+    setCharacterAnalysisError("");
+    setCharacterAnalysisProvider("");
+    setCharacterAnalysisSaved(false);
+    try {
+      const response = await fetch("/api/storyboard/analyze-characters-cloud", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script: scriptText }),
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) {
+        const message = typeof result === "object" && result !== null
+          && "error" in result && typeof result.error === "string"
+          ? result.error : `Cloud character analysis failed (${response.status}).`;
+        throw new Error(message);
+      }
+      setCharacterAnalysisCandidates(normalizeStoryboardCharacterAnalysis(result, scriptText).characters
+        .map((character) => ({ ...character, id: crypto.randomUUID() })));
+      if (typeof result === "object" && result !== null && "provider" in result
+        && typeof result.provider === "string") {
+        const previousErrors = "previousErrors" in result && Array.isArray(result.previousErrors)
+          ? result.previousErrors.filter((message): message is string => typeof message === "string")
+          : [];
+        setCharacterAnalysisProvider([
+          ...previousErrors,
+          `Analysis completed with ${result.provider}.`,
+        ].join(" "));
+      }
+      setCharacterAnalysisRun(true);
+      setCharacterAnalysisSourceScript(scriptText);
+    } catch (error) {
+      setCharacterAnalysisCloudError(error instanceof Error
+        ? error.message
+        : "Could not analyze characters with Gemini.");
+    } finally {
+      setAnalyzingCharactersCloud(false);
     }
   };
 
@@ -1483,22 +1557,28 @@ export default function StoryboardTab({
                 {loadingCharacterAnalysisModels ? "Loading…" : "Refresh models"}
               </button>
               <button type="button" className="storyboard-primary-action"
-                disabled={!scriptText.trim() || !characterAnalysisModel || analyzingCharacters
+                disabled={!scriptText.trim() || !characterAnalysisModel || analyzingCharacters || analyzingCharactersCloud
                   || savingCharacterReferenceIds.size > 0}
                 onClick={() => void analyzeCharacters()}>
                 {analyzingCharacters ? "Analyzing locally…" : "Analyze characters locally"}
               </button>
+              <button type="button" className="storyboard-primary-action"
+                disabled={!scriptText.trim() || analyzingCharactersCloud || analyzingCharacters
+                  || savingCharacterReferenceIds.size > 0}
+                onClick={() => void analyzeCharactersCloud()}>
+                {analyzingCharactersCloud ? "Analyzing with Gemini…" : "Analyze with Gemini"}
+              </button>
             </div>
           </div>
           <p className="storyboard-character-analysis-note">
-            Script analysis uses Ollama on this computer. Uploading a reference stays local; generating a sheet uses the selected storyboard image model and may cost money.
+            Local analysis uses Ollama on this computer. Analyze with Gemini sends the script to Atlas Cloud, or Google Gemini if Atlas fails and a Gemini key is configured; provider charges may apply. Uploading a reference stays local; generating a sheet may cost money.
           </p>
           {unreviewedCharacterNameHints.length > 0 && (
-            <div className="storyboard-character-hints">
+            <details className="storyboard-character-hints">
+              <summary>Possible names and IDs (local text matches, not AI results)</summary>
               <div>
-                <h4>Possible names and IDs found in the script</h4>
                 <p className="storyboard-character-analysis-note">
-                  These local text-pattern matches are suggestions, not confirmed characters. Add any relevant ones to the review before saving the cast.
+                  These optional text-pattern matches may miss characters or include non-characters. They are not sent as character suggestions to either AI. Add relevant ones to the review manually.
                 </p>
               </div>
               {unreviewedCharacterNameHints.map((hint) => (
@@ -1513,7 +1593,7 @@ export default function StoryboardTab({
                   </button>
                 </article>
               ))}
-            </div>
+            </details>
           )}
           {characterAnalysisRun && characterAnalysisSourceScript !== scriptText && (
             <p className="storyboard-inline-error" role="alert">
@@ -1544,6 +1624,7 @@ export default function StoryboardTab({
                     onSaveAsset={onSaveCharacterReference}
                     onBusyChange={setCharacterReferenceBusy}
                     onAddToWorkflow={onAddCharacterReferenceToWorkflow}
+                    onCreateSheetWorkflow={() => onCreateCharacterSheetWorkflow(character.id)}
                     onUpdate={(patch) => onCharactersChange(characters.map((current) =>
                       current.id === character.id ? { ...current, ...patch } : current))}
                   />
@@ -1623,6 +1704,14 @@ export default function StoryboardTab({
                     referenceKey={candidate.id}
                     onSaveAsset={onSaveCharacterReference}
                     onBusyChange={setCharacterReferenceBusy}
+                    onCreateSheetWorkflow={characterAnalysisSaved
+                      ? () => {
+                        const saved = characters.find((character) =>
+                          character.id === candidate.id
+                          || character.name.toLocaleLowerCase() === candidate.name.trim().toLocaleLowerCase());
+                        if (saved) onCreateCharacterSheetWorkflow(saved.id);
+                      }
+                      : undefined}
                     onUpdate={(patch) => updateCharacterCandidateById(candidate.id, patch)}
                   />
                 </article>
@@ -1630,9 +1719,14 @@ export default function StoryboardTab({
               <button type="button" className="storyboard-primary-action"
                 disabled={characterAnalysisSourceScript !== scriptText || savingCharacterReferenceIds.size > 0}
                 onClick={saveCharacterCast}>Save cast to project</button>
+              {!characterAnalysisSaved && <p className="storyboard-character-analysis-note">
+                Save the reviewed cast before creating a character-sheet workflow.
+              </p>}
             </div>
           )}
           {characterAnalysisError && <p className="storyboard-inline-error" role="alert">{characterAnalysisError}</p>}
+          {characterAnalysisCloudError && <p className="storyboard-inline-error" role="alert">{characterAnalysisCloudError}</p>}
+          {characterAnalysisProvider && <p className="storyboard-character-analysis-note" role="status">{characterAnalysisProvider}</p>}
           {characterAnalysisSaved && <p className="storyboard-character-analysis-saved" role="status">Reviewed cast saved to the project.</p>}
           {!characterAnalysisRun && (
             <button type="button" className="storyboard-secondary-action storyboard-character-add"

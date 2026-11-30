@@ -12,11 +12,13 @@ require.extensions[".ts"] = (module, filename) => {
 };
 const {
   buildStoryboardVideoPrompt,
+  characterWithUnapprovedSheet,
   collectStoryboardVideoCandidates,
   rebindStoryboardWorkflowReferences,
   resolveWorkflowCharacterReferences,
   resolveStoryboardFrameReference,
   resolveWorkflowStoryboardFrames,
+  resolveCharacterSheetTarget,
 } = require(path.join(__dirname, "..", "src", "lib", "storyboard-workflow.ts"));
 const { normalizeStoryboard } = require(path.join(__dirname, "..", "src", "lib", "StoryboardData.ts"));
 
@@ -34,6 +36,29 @@ const workflows = [{
     }],
   },
 }];
+
+test("character sheet targets resolve across workflows and reject missing or malformed targets", () => {
+  const character = { id: "robot", name: "Robot", visualDescription: "metal", aliases: [], evidence: [], appearances: [] };
+  const target = JSON.parse(JSON.stringify({ characterId: "robot", storyboardWorkflowId: "workflow-1" }));
+  assert.equal(resolveCharacterSheetTarget(target, workflows, [character]).character, character);
+  assert.throws(() => resolveCharacterSheetTarget(null, workflows, [character]), /valid storyboard target/);
+  assert.throws(() => resolveCharacterSheetTarget(target, [], [character]), /no longer exists/);
+  assert.throws(() => resolveCharacterSheetTarget(target, workflows, []), /no longer exists/);
+});
+
+test("a returned sheet replaces the reference without approving it", () => {
+  const character = {
+    id: "robot", name: "Robot", visualDescription: "metal", aliases: [], evidence: [], appearances: [],
+    referenceImageMediaAssetId: "old", referenceImageApproved: true, referenceImageModel: "old-model",
+  };
+  const updated = characterWithUnapprovedSheet(character, "new");
+  assert.equal(updated.referenceImageMediaAssetId, "new");
+  assert.equal(updated.referenceImageApproved, false);
+  assert.equal(updated.referenceImageSource, "generated");
+  assert.equal(updated.referenceImageModel, undefined);
+  assert.equal(character.referenceImageMediaAssetId, "old");
+  assert.throws(() => characterWithUnapprovedSheet(character, ""), /unavailable/);
+});
 
 test("resolves storyboard frames by workflow, scene, and shot IDs", () => {
   assert.equal(resolveStoryboardFrameReference({

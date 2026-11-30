@@ -20,6 +20,9 @@ const {
 const { POST } = require(path.join(
   __dirname, "..", "src", "app", "api", "storyboard", "analyze-characters", "route.ts",
 ));
+const { POST: postCloudAnalysis } = require(path.join(
+  __dirname, "..", "src", "app", "api", "storyboard", "analyze-characters-cloud", "route.ts",
+));
 
 const script = [
   "INT. LAB - NIGHT",
@@ -49,7 +52,8 @@ function post(body) {
 }
 
 test("normalizes exact script evidence and numbered appearance references", () => {
-  assert.deepEqual(normalizeStoryboardCharacterAnalysis(characterResponse, script), {
+  const normalized = normalizeStoryboardCharacterAnalysis(characterResponse, script);
+  assert.deepEqual(normalized, {
     characters: [{
       name: "MARA",
       aliases: [],
@@ -62,6 +66,12 @@ test("normalizes exact script evidence and numbered appearance references", () =
       }],
     }],
   });
+  assert.deepEqual(normalizeStoryboardCharacterAnalysis(normalized, script), normalized);
+  assert.throws(() => normalizeStoryboardCharacterAnalysis({
+    characters: [{ ...normalized.characters[0], appearances: [{
+      shotNumber: 121, sceneHeading: "", evidence: "MARA enters the lab.",
+    }] }],
+  }, script), /invalid appearance/i);
 });
 
 test("finds likely character IDs and screenplay dialogue cues with exact evidence", () => {
@@ -89,6 +99,17 @@ test("finds likely character IDs and screenplay dialogue cues with exact evidenc
       evidence: ["MARA (V.O.)\nI found the map."],
     },
   ]);
+});
+
+test("does not mistake hyphenated descriptions for character identifiers", () => {
+  const hints = findStoryboardCharacterNameHints([
+    "**Visual Style:** painterly 3D sci-fi with knee-high retro-futuristic details.",
+    "## CHARACTER BIBLE: UNIT-07",
+    "UNIT-07 has ochre-yellow weathered metal.",
+    "## CHARACTER BIBLE: Jean-Luc",
+    "Jean-Luc waves.",
+  ].join("\n"));
+  assert.deepEqual(hints.map((hint) => hint.name), ["UNIT-07", "Jean-Luc"]);
 });
 
 test("rejects malformed, unverified, and out-of-range character details", () => {
@@ -187,5 +208,80 @@ test("rejects oversized scripts before contacting local Ollama", async () => {
     assert.equal(response.status, 400);
   } finally {
     global.fetch = originalFetch;
+  }
+});
+
+test("cloud analysis uses Atlas Gemini and preserves validated shot appearances for the client", async () => {
+  const originalFetch = global.fetch;
+  const previousAtlas = process.env.ATLASCLOUD_API_KEY;
+  const previousGemini = process.env.GEMINI_API_KEY;
+  process.env.ATLASCLOUD_API_KEY = "test-atlas";
+  delete process.env.GEMINI_API_KEY;
+  const calls = [];
+  global.fetch = async (url, options) => {
+    calls.push({ url: String(url), options });
+    return Response.json({ candidates: [{ content: { parts: [
+      { thought: true, text: "not final output" },
+      { text: JSON.stringify(characterResponse) },
+    ] } }] });
+  };
+  try {
+    const response = await postCloudAnalysis(new Request("http://localhost/api/storyboard/analyze-characters-cloud", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ script }),
+    }));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.provider, "Atlas Cloud");
+    assert.deepEqual(normalizeStoryboardCharacterAnalysis(result, script),
+      normalizeStoryboardCharacterAnalysis(characterResponse, script));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://api.atlascloud.ai/v1/models/google/gemini-3.8-flash:generateContent");
+    const body = JSON.parse(calls[0].options.body);
+    assert.equal(body.generationConfig.responseMimeType, "application/json");
+    assert.equal(body.generationConfig.responseJsonSchema.type, "object");
+  } finally {
+    global.fetch = originalFetch;
+    if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY;
+    else process.env.ATLASCLOUD_API_KEY = previousAtlas;
+    if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGemini;
+  }
+});
+
+test("cloud analysis reports Atlas failure and uses Google only when its key is configured", async () => {
+  const originalFetch = global.fetch;
+  const originalError = console.error;
+  const previousAtlas = process.env.ATLASCLOUD_API_KEY;
+  const previousGemini = process.env.GEMINI_API_KEY;
+  process.env.ATLASCLOUD_API_KEY = "test-atlas";
+  process.env.GEMINI_API_KEY = "test-gemini";
+  const calls = [];
+  console.error = () => {};
+  global.fetch = async (url) => {
+    calls.push(String(url));
+    if (calls.length === 1) return Response.json({ error: "unavailable" }, { status: 503 });
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(characterResponse) }] } }] });
+  };
+  try {
+    const response = await postCloudAnalysis(new Request("http://localhost/api/storyboard/analyze-characters-cloud", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ script }),
+    }));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.provider, "Google Gemini");
+    assert.match(result.previousErrors[0], /Atlas Cloud.*503/);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /^https:\/\/generativelanguage\.googleapis\.com\//);
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalError;
+    if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY;
+    else process.env.ATLASCLOUD_API_KEY = previousAtlas;
+    if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGemini;
   }
 });

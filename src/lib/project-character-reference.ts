@@ -15,6 +15,17 @@ export async function loadApprovedCharacterReferenceImage(
     throw new Error(`${character.name} needs an approved character reference before generation.`);
   }
 
+  const file = await loadCharacterReferenceFile(assetId, projectSession);
+  if (!file.type.startsWith("image/")) {
+    throw new Error(`The saved reference for ${character.name} is not an image.`);
+  }
+  return storyboardReferenceImageDataUrl(file);
+}
+
+export async function loadCharacterReferenceFile(
+  assetId: string,
+  projectSession: ProjectFolderSession | null,
+): Promise<File> {
   let file: File;
   if (projectSession) {
     try {
@@ -33,8 +44,5 @@ export async function loadApprovedCharacterReferenceImage(
   } else {
     file = await loadProjectMediaFile(assetId);
   }
-  if (!file.type.startsWith("image/")) {
-    throw new Error(`The saved reference for ${character.name} is not an image.`);
-  }
-  return storyboardReferenceImageDataUrl(file);
+  return file;
 }

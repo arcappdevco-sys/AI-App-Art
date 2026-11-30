@@ -2,7 +2,7 @@ export const PROJECT_WORKSPACE_DOCUMENT_FILE_NAME = "fal-flow.workspace.json";
 export const PROJECT_WORKSPACE_DOCUMENT_FORMAT = "fal-flow-workspace";
 export const PROJECT_WORKSPACE_DOCUMENT_VERSION = 1;
 
-export type ProjectWorkspaceView = "storyboard" | "workflow" | "editor" | "compositor";
+export type ProjectWorkspaceView = "storyboard" | "storyboard2" | "workflow" | "editor" | "compositor";
 
 export type ProjectWorkspaceState = {
   version: 1;
@@ -10,6 +10,8 @@ export type ProjectWorkspaceState = {
   workflows: unknown[];
   characters?: unknown[];
   activeView: ProjectWorkspaceView;
+  lastWorkflowId?: string;
+  lastStoryboard2WorkflowId?: string;
 };
 
 export type ProjectWorkspaceDocument = {
@@ -29,7 +31,7 @@ function isText(value: unknown): value is string {
 }
 
 export function isProjectWorkspaceView(value: unknown): value is ProjectWorkspaceView {
-  return value === "storyboard" || value === "workflow" || value === "editor" || value === "compositor";
+  return value === "storyboard" || value === "storyboard2" || value === "workflow" || value === "editor" || value === "compositor";
 }
 
 function normalizeState(value: unknown): ProjectWorkspaceState {
@@ -60,6 +62,10 @@ function normalizeState(value: unknown): ProjectWorkspaceState {
     activeWorkflowId: value.activeWorkflowId,
     workflows: value.workflows,
     ...(Array.isArray(value.characters) ? { characters: value.characters } : {}),
+    ...(isText(value.lastWorkflowId) && workflowIds.includes(value.lastWorkflowId)
+      ? { lastWorkflowId: value.lastWorkflowId } : {}),
+    ...(isText(value.lastStoryboard2WorkflowId) && workflowIds.includes(value.lastStoryboard2WorkflowId)
+      ? { lastStoryboard2WorkflowId: value.lastStoryboard2WorkflowId } : {}),
     activeView: isProjectWorkspaceView(value.activeView) ? value.activeView : "workflow",
   };
 }

@@ -10,6 +10,7 @@ import {
   type OllamaPromptContext,
 } from "@/lib/ollama-chat";
 import type { StoryboardScriptResult } from "@/lib/StoryboardScript";
+import type { StoryboardCharacter } from "@/lib/StoryboardData";
 import {
   formatOllamaStoryboardPromptContext,
   normalizeOllamaStoryboardPrompt,
@@ -20,7 +21,7 @@ import {
 import type { OllamaWorkflowContext } from "@/lib/ollama-workflow-context";
 import { validatePromptAssistantCandidate } from "@/lib/prompt-assistant-profiles";
 
-type ChatMode = "prompt" | "workflow" | "general";
+type ChatMode = "prompt" | "workflow" | "general" | "characters";
 
 type ChatMessage = {
   role: "user" | "assistant";
@@ -42,6 +43,7 @@ export default function OllamaChat({
   promptContext,
   storyboardContext,
   workflowContext,
+  characters,
   onApplyPrompt,
   onApplyStoryboardShot,
   onEndPromptHelp,
@@ -51,6 +53,7 @@ export default function OllamaChat({
   promptContext: OllamaPromptContext | null;
   storyboardContext: OllamaStoryboardContext | null;
   workflowContext: OllamaWorkflowContext | null;
+  characters: StoryboardCharacter[];
   onApplyPrompt: (context: OllamaPromptContext, candidate: string, request: string) => OllamaPromptApplyResult;
   onApplyStoryboardShot: (
     context: Pick<OllamaStoryboardContext, "workflowId" | "scopeId">,
@@ -84,14 +87,16 @@ export default function OllamaChat({
     : selectedMode === "prompt" && storyboardContext ? "prompt"
       : selectedMode === "workflow" && workflowContext ? "workflow"
         : selectedMode === "general" ? "general"
-          : storyboardContext ? "prompt" : workflowContext ? "workflow" : "general";
+          : selectedMode === "characters" && characters.length > 0 ? "characters"
+            : storyboardContext ? "prompt" : workflowContext ? "workflow" : "general";
   const activeStoryboardContext = mode === "prompt" ? storyboardContext : null;
   const activeWorkflowContext = mode === "workflow" ? workflowContext : null;
   const storyboardScopeId = activeStoryboardContext?.scopeId ?? null;
   const workflowScopeId = activeWorkflowContext?.scopeId ?? null;
   const activeMessages = promptContext ? promptMessages
     : mode === "prompt" ? storyboardPromptMessages
-      : mode === "workflow" ? workflowMessages : messages;
+      : mode === "workflow" ? workflowMessages
+        : mode === "characters" ? messages : messages;
   const parsedResponses = useMemo(() => activeMessages.map((message) => (
     message.role === "assistant" ? parseStructuredStoryboardScript(message.content) : null
   )), [activeMessages]);
@@ -198,6 +203,7 @@ export default function OllamaChat({
     controller.current = current;
     const activePromptContext = promptContext;
     const requestWorkflowContext = activeWorkflowContext;
+    const requestCharactersContext = mode === "characters" ? characters : null;
     setPending(content);
     setDraft("");
     setError("");
@@ -228,6 +234,13 @@ export default function OllamaChat({
             storyboardAspectRatio: requestStoryboardContext.aspectRatio,
           } : {}),
           ...(requestWorkflowContext ? { workflowContext: requestWorkflowContext.text } : {}),
+          ...(requestCharactersContext ? { charactersContext: JSON.stringify(requestCharactersContext.map(c => ({
+            name: c.name,
+            aliases: c.aliases,
+            visualDescription: c.visualDescription,
+            appearances: c.appearances,
+            hasReference: c.referenceImageApproved && Boolean(c.referenceImageMediaAssetId),
+          }))) } : {}),
         }),
         signal: current.signal,
       });
@@ -364,7 +377,7 @@ export default function OllamaChat({
               <select id="ollama-chat-mode" value={mode} disabled={Boolean(pending)}
                 onChange={(event) => {
                   const nextMode = event.target.value;
-                  if (nextMode === "prompt" || nextMode === "workflow" || nextMode === "general") {
+                  if (nextMode === "prompt" || nextMode === "workflow" || nextMode === "general" || nextMode === "characters") {
                     setSelectedMode(nextMode);
                     setError("");
                   }
@@ -372,6 +385,7 @@ export default function OllamaChat({
                 <option value="prompt" disabled={!storyboardContext}>Prompt Assistant</option>
                 <option value="workflow" disabled={!workflowContext}>Workflow Help</option>
                 <option value="general">General Chat</option>
+                <option value="characters" disabled={characters.length === 0}>Character List</option>
               </select>
             </div>
           )}
@@ -399,6 +413,12 @@ export default function OllamaChat({
               )}
             </div>
           )}
+          {mode === "characters" && (
+            <div className="ff-ollama-prompt-context">
+              <span>Project characters · {characters.length} saved</span>
+              <p>Ask Ollama to list, describe, or summarize the saved character cast. References and visual traits are included.</p>
+            </div>
+          )}
           <div className="ff-ollama-model">
             <label htmlFor="ollama-model">Model</label>
             <select id="ollama-model" value={model} disabled={loadingModels || Boolean(pending)}
@@ -410,14 +430,16 @@ export default function OllamaChat({
               {loadingModels ? "Loading…" : "Refresh"}
             </button>
           </div>
-          <div className="ff-ollama-messages" ref={listRef} aria-live="polite">
+<div className="ff-ollama-messages" ref={listRef} aria-live="polite">
             {!activeMessages.length && !pending && <p className="ff-ollama-empty">{promptContext
               ? "Ask Ollama to revise this prompt or answer a question about it. Nothing changes until you apply a reply."
               : activeStoryboardContext
                 ? "Ask for an image prompt for a shot, such as “Write a prompt for Shot 04.”"
                 : activeWorkflowContext
                   ? "Ask how the active workflow is configured or how to connect its nodes."
-                : "Ask a question, build a script, or request an importable storyboard."}</p>}
+                  : mode === "characters"
+                    ? "Ask Ollama to list, describe, or summarize the saved character cast."
+                    : "Ask a question, build a script, or request an importable storyboard."}</p>}
             {activeMessages.map((message, index) => (
               <div className={`ff-ollama-message ff-ollama-${message.role}`} key={index}>
                 <strong>{message.role === "user" ? "You" : "Ollama"}</strong>

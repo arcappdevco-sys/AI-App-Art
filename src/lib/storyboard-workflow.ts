@@ -9,6 +9,33 @@ import {
 import type { NodeDef } from "./types";
 
 type StoryboardPromptScene = Pick<StoryboardScene, "title">;
+export function resolveCharacterSheetTarget(
+  value: unknown,
+  workflows: readonly { id: string }[],
+  characters: readonly StoryboardCharacter[],
+) {
+  if (!isRecord(value) || typeof value.characterId !== "string" || !value.characterId
+    || typeof value.storyboardWorkflowId !== "string" || !value.storyboardWorkflowId) {
+    throw new Error("This character sheet has no valid storyboard target.");
+  }
+  const character = characters.find((item) => item.id === value.characterId);
+  if (!character || !workflows.some((item) => item.id === value.storyboardWorkflowId)) {
+    throw new Error("The original character or storyboard no longer exists.");
+  }
+  return { character, storyboardWorkflowId: value.storyboardWorkflowId };
+}
+
+export function characterWithUnapprovedSheet(character: StoryboardCharacter, assetId: string): StoryboardCharacter {
+  if (!assetId) throw new Error("The saved character sheet is unavailable.");
+  return {
+    ...character,
+    referenceImageMediaAssetId: assetId,
+    referenceImageApproved: false,
+    referenceImageSource: "generated",
+    referenceImageModel: undefined,
+  };
+}
+
 type StoryboardPromptShot = Pick<
   StoryboardShot,
   "title" | "description" | "shotType" | "cameraMove" | "durationSeconds"

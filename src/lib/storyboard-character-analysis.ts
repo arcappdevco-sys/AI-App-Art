@@ -32,17 +32,29 @@ const NON_CHARACTER_CUES = new Set([
   "duration",
   "ext",
   "extreme close up",
+  "fantasy",
+  "genre",
+  "horror",
   "int",
   "int ext",
   "location",
+  "mood",
   "morning",
   "night",
+  "science fiction",
   "scene",
   "scene heading",
+  "setting",
   "shot",
   "shot type",
+  "sci fi",
+  "style",
+  "thriller",
+  "tone",
+  "universe",
   "visual",
   "visual style",
+  "world",
 ]);
 
 export const STORYBOARD_CHARACTER_ANALYSIS_SCHEMA = {
@@ -115,11 +127,14 @@ export function findStoryboardCharacterNameHints(script: string): StoryboardChar
     const line = lines[index].trim();
     if (!line) continue;
 
+    const bibleHeading = /^#{1,6}\s+character bible\s*:\s*(.+?)\s*$/i.exec(line);
+    if (bibleHeading) addCharacterNameHint(hints, bibleHeading[1], line);
+
     identifierPattern.lastIndex = 0;
     for (const match of line.matchAll(identifierPattern)) {
       const name = match[0];
       const prefix = name.split(/[-_]/, 1)[0].toLocaleLowerCase();
-      if (prefix === "shot" || prefix === "scene") continue;
+      if (!/\p{N}/u.test(name) || prefix === "shot" || prefix === "scene") continue;
       addCharacterNameHint(hints, name, line);
     }
 
@@ -161,13 +176,29 @@ function readStringArray(value: unknown, maximumItems: number, maximumLength: nu
 }
 
 function parseAppearance(value: unknown, script: string): StoryboardCharacterAppearance {
-  if (!isRecord(value) || typeof value.reference !== "string" || !value.reference.trim()
-    || value.reference.length > 300 || typeof value.evidence !== "string"
+  if (!isRecord(value) || typeof value.evidence !== "string"
     || !value.evidence.trim() || value.evidence.length > 1000) {
     throw new Error("Character analysis contains an invalid appearance reference.");
   }
   if (!sourceContains(script, value.evidence)) {
     throw new Error("Character analysis included appearance evidence not found in the script.");
+  }
+  if ("shotNumber" in value || "sceneHeading" in value) {
+    if ((value.shotNumber !== null && (typeof value.shotNumber !== "number"
+      || !Number.isInteger(value.shotNumber) || value.shotNumber < 1
+      || value.shotNumber > STORYBOARD_CHARACTER_ANALYSIS_MAX_APPEARANCES))
+      || typeof value.sceneHeading !== "string" || value.sceneHeading.length > 300
+      || (value.shotNumber === null && !value.sceneHeading.trim())) {
+      throw new Error("Character analysis contains an invalid appearance reference.");
+    }
+    return {
+      shotNumber: value.shotNumber,
+      sceneHeading: value.sceneHeading.trim(),
+      evidence: value.evidence.trim(),
+    };
+  }
+  if (typeof value.reference !== "string" || !value.reference.trim() || value.reference.length > 300) {
+    throw new Error("Character analysis contains an invalid appearance reference.");
   }
   const reference = value.reference.trim();
   const shotMatch = /\bshot\s*#?\s*0*(\d+)\b/i.exec(reference);

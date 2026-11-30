@@ -29,6 +29,12 @@ import type { PortType } from "@/lib/types";
 import { OLLAMA_PROMPT_CONTEXT_MAX_LENGTH, type OllamaPromptContextInput } from "@/lib/ollama-chat";
 import { findPromptAssistantTargets, promptAssistantTargetContext } from "@/lib/prompt-assistant-profiles";
 import { CAMERA_TRACK_JSON_EXAMPLE } from "@/lib/camera-guide";
+import StoryboardScriptNode from "@/components/StoryboardScriptNode";
+import StoryboardCharacterReviewNode from "@/components/StoryboardCharacterReviewNode";
+import StoryboardHeroNode from "@/components/StoryboardHeroNode";
+import StoryboardReferenceSheetNode from "@/components/StoryboardReferenceSheetNode";
+import StoryboardTurnaroundNode from "@/components/StoryboardTurnaroundNode";
+import { WorkflowPortContext, verticalPortOffset } from "@/components/WorkflowPortContext";
 
 export const WorkflowRunContext = createContext<{
   runNode: (nodeId: string) => void;
@@ -36,6 +42,14 @@ export const WorkflowRunContext = createContext<{
   lowSettingsNodeIds: string[];
   openEditor: () => void;
   openPromptChat: (context: OllamaPromptContextInput) => void;
+  sendCharacterSheet: (nodeId: string, sourceUrl: string) => Promise<void>;
+  analyzeStoryboardScript: (nodeId: string) => void;
+  generateStoryboard2Hero: (nodeId: string) => Promise<void>;
+  generateStoryboard2Sheet: (nodeId: string) => Promise<void>;
+  generateStoryboard2Turnaround: (nodeId: string) => Promise<void>;
+  loadStoryboard2Hero: (assetId: string) => Promise<File>;
+  projectKey: string;
+  vertical: boolean;
 } | null>(null);
 
 const PROMPT_CONTEXT_IMAGE_INPUTS = {
@@ -44,7 +58,7 @@ const PROMPT_CONTEXT_IMAGE_INPUTS = {
   reference_images: "Reference images",
 } as const;
 
-function mediaFileType(blob: Blob, sourceUrl: string) {
+export function mediaFileType(blob: Blob, sourceUrl: string) {
   const extensions: Record<string, { type: string; extension: string }> = {
     "image/png": { type: "image/png", extension: "png" },
     "image/jpeg": { type: "image/jpeg", extension: "jpg" },
@@ -100,26 +114,28 @@ async function readMediaBlob(response: Response) {
   return new Blob(chunks, { type: response.headers.get("content-type") ?? "" });
 }
 
-async function resolveMediaBlob(sourceUrl: string) {
+export async function resolveMediaBlob(sourceUrl: string, signal?: AbortSignal) {
   const protocol = new URL(sourceUrl, window.location.href).protocol;
   if (protocol !== "blob:" && protocol !== "data:" && protocol !== "http:" && protocol !== "https:") {
     throw new Error("Only data, blob, HTTP, and HTTPS media URLs can be sent.");
   }
 
   if (protocol !== "http:" && protocol !== "https:") {
-    const response = await fetch(sourceUrl);
+    const response = await fetch(sourceUrl, { signal });
     if (!response.ok) throw new Error(`Could not read the media (${response.status}).`);
     return readMediaBlob(response);
   }
 
   let response: Response;
   try {
-    response = await fetch(sourceUrl);
-  } catch {
+    response = await fetch(sourceUrl, { signal });
+  } catch (error) {
+    if (signal?.aborted) throw error;
     response = await fetch("/api/media/download", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: sourceUrl }),
+      signal,
     });
   }
   if (!response.ok) {
@@ -136,6 +152,28 @@ async function resolveMediaBlob(sourceUrl: string) {
     throw new Error(reason);
   }
   return readMediaBlob(response);
+}
+
+function CharacterSheetSendAction({ nodeId, sourceUrl }: { nodeId: string; sourceUrl: string }) {
+  const runControl = useContext(WorkflowRunContext);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  return (
+    <div className="ff-media-send">
+      <button type="button" className="ff-download nodrag" disabled={sending || !runControl}
+        onClick={(event) => {
+          event.stopPropagation();
+          setSending(true);
+          setError("");
+          void runControl?.sendCharacterSheet(nodeId, sourceUrl).catch((caught: unknown) => {
+            setError(caught instanceof Error ? caught.message : "Could not send this character sheet.");
+          }).finally(() => setSending(false));
+        }}>
+        {sending ? "Sending…" : "Send to Storyboard"}
+      </button>
+      {error && <span className="ff-media-send-error" role="alert">{error}</span>}
+    </div>
+  );
 }
 
 function createMediaFileName(label: string, extension: string) {
@@ -249,11 +287,12 @@ function VideoPreview({ url, atlas }: { url: string; atlas: boolean }) {
   );
 }
 
-function Media({ value, type: declaredType, atlasVideo, previewLabel }: {
+function Media({ value, type: declaredType, atlasVideo, previewLabel, characterSheetNodeId }: {
   value: unknown;
   type?: PortType;
   atlasVideo: boolean;
   previewLabel?: string;
+  characterSheetNodeId?: string;
 }) {
   const [imageError, setImageError] = useState(false);
   if (typeof value !== "string" || !value) return null;
@@ -273,6 +312,9 @@ function Media({ value, type: declaredType, atlasVideo, previewLabel }: {
       <div className="ff-media-actions">
         <a className="ff-download" href={value} target="_blank" rel="noreferrer">Download</a>
         {previewLabel && <PreviewSendAction key={value} sourceUrl={value} nodeLabel={previewLabel} />}
+        {type === "image" && characterSheetNodeId && (
+          <CharacterSheetSendAction key={value} nodeId={characterSheetNodeId} sourceUrl={value} />
+        )}
       </div>
     </>
   );
@@ -321,6 +363,30 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
   const displayedOutputs: Record<string, unknown> = isPreviewNode && atlasVideo
     ? { media: previewVideo }
     : d.outputs ?? {};
+  if (d.type === "storyboard2/script") {
+    return <StoryboardScriptNode id={id} params={d.params} running={Boolean(runControl?.isRunning)}
+      onAnalyze={(nodeId) => runControl?.analyzeStoryboardScript(nodeId)}
+      log={typeof d.log === "string" ? d.log : ""} />;
+  }
+  if (d.type === "storyboard2/character-review") {
+    return <StoryboardCharacterReviewNode id={id} params={d.params} outputs={d.outputs}
+      running={Boolean(runControl?.isRunning)} log={typeof d.log === "string" ? d.log : ""} />;
+  }
+  if (d.type === "storyboard2/hero" && runControl) {
+    return <StoryboardHeroNode id={id} params={d.params} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""} generate={runControl.generateStoryboard2Hero}
+      loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+  }
+  if (d.type === "storyboard2/reference-sheet" && runControl) {
+    return <StoryboardReferenceSheetNode id={id} params={d.params} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
+      generate={runControl.generateStoryboard2Sheet} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+  }
+  if (d.type === "storyboard2/turnaround" && runControl) {
+    return <StoryboardTurnaroundNode id={id} params={d.params} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
+      generate={runControl.generateStoryboard2Turnaround} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+  }
   const isOmniImage = d.type === "input/image" && (
     d.omniAutoCreatedFor
     || renderedEdges.some((edge) => edge.source === id
@@ -1396,6 +1462,7 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
   const promptHelpTooLong = promptHelpText.length > OLLAMA_PROMPT_CONTEXT_MAX_LENGTH;
 
   return (
+    <WorkflowPortContext.Provider value={{ vertical: Boolean(runControl?.vertical), inputs: Object.keys(def.inputs) }}>
     <>
     {selected && (
       <NodeResizeControl
@@ -1503,10 +1570,11 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
         .map(([name, type]) => (
           <Fragment key={name}>
             <div className="ff-port ff-in">
-              <Handle type="target" position={Position.Left} id={name}
+              <Handle type="target" position={runControl?.vertical ? Position.Top : Position.Left} id={name}
                 isConnectable={!def.disabledInputs?.[name]}
                 title={def.disabledInputs?.[name]}
-                style={{ background: PORT_COLORS[type], opacity: def.disabledInputs?.[name] ? 0.4 : 1 }} />
+                style={{ background: PORT_COLORS[type], opacity: def.disabledInputs?.[name] ? 0.4 : 1,
+                  ...(runControl?.vertical ? { left: verticalPortOffset(Object.keys(def.inputs), name) } : {}) }} />
               {isKling
                 ? name === "middle_images" ? "Middle keyframes"
                   : name === "end_image" ? "Last frame"
@@ -2077,8 +2145,9 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
       {Object.entries(def.outputs).map(([name, type]) => (
         <div className="ff-port ff-out" key={name}>
           {name}
-          <Handle type="source" position={Position.Right} id={name}
-            style={{ background: PORT_COLORS[type] }} />
+          <Handle type="source" position={runControl?.vertical ? Position.Bottom : Position.Right} id={name}
+            style={{ background: PORT_COLORS[type],
+              ...(runControl?.vertical ? { left: verticalPortOffset(Object.keys(def.outputs), name) } : {}) }} />
         </div>
       ))}
 
@@ -2089,6 +2158,7 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
           type={outputPreviewType(name, def.outputs, previewInputType)}
           atlasVideo={atlasVideo}
           previewLabel={isPreviewNode ? d.title || def.label || "workflow" : undefined}
+          characterSheetNodeId={isPreviewNode && name === "media" && d.characterSheetTarget ? id : undefined}
         />
       ))}
       {isPreviewNode && !Object.entries(displayedOutputs).some(([name, value]) =>
@@ -2108,5 +2178,6 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
       {d.log ? <div className="ff-log">{d.log}</div> : null}
     </div>
     </>
+    </WorkflowPortContext.Provider>
   );
 }

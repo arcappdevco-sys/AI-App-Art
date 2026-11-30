@@ -24,6 +24,7 @@ import {
 import { OLLAMA_WORKFLOW_CONTEXT_MAX_LENGTH } from "../../../lib/ollama-workflow-context";
 
 const OLLAMA_URL = "http://127.0.0.1:11434";
+const OLLAMA_CHARACTERS_CONTEXT_MAX_LENGTH = 30_000;
 const OLLAMA_CHAT_SYSTEM_PROMPT = [
   "You are a helpful local assistant inside fal flow. Help users write and refine scripts, storyboards, prompts, and workflows.",
   "You cannot directly change app data. The user must explicitly apply a compatible storyboard response in the app.",
@@ -93,6 +94,15 @@ function workflowHelpSystemPrompt(context: string) {
   return [
     OLLAMA_WORKFLOW_HELP_SYSTEM_PROMPT,
     `Active workflow graph context (JSON):\n${context}`,
+  ].join("\n\n");
+}
+
+function charactersSystemPrompt(context: string) {
+  return [
+    "You are a helpful local assistant inside fal flow. The user is asking about the saved character cast for this project.",
+    "The character list is provided as JSON context. It includes each character's name, aliases, visual description, appearances, and whether they have an approved reference image.",
+    "Answer questions about the characters, summarize the cast, describe individual characters, or suggest how they could be used in storyboards. Do not claim to modify the app data.",
+    `Saved project characters (JSON):\n${context}`,
   ].join("\n\n");
 }
 
@@ -182,12 +192,14 @@ export async function POST(request: Request) {
   let promptContext: PromptHelpContext | undefined;
   let storyboardContext: string | undefined;
   let workflowContext: string | undefined;
+  let charactersContext: string | undefined;
   let storyboardMode: "prompt" | "help" = "help";
   let storyboardAspectRatio: StoryboardAspectRatio = "16:9";
   const contextCount = [
     payload.promptContext !== undefined,
     payload.storyboardContext !== undefined,
     payload.workflowContext !== undefined,
+    payload.charactersContext !== undefined,
   ].filter(Boolean).length;
   if (contextCount > 1) {
     return NextResponse.json({ error: "Choose one chat context at a time." }, { status: 400 });
@@ -246,6 +258,22 @@ export async function POST(request: Request) {
     }
     workflowContext = payload.workflowContext;
   }
+  if (payload.charactersContext !== undefined) {
+    if (typeof payload.charactersContext !== "string"
+      || !payload.charactersContext.trim()
+      || payload.charactersContext.length > OLLAMA_CHARACTERS_CONTEXT_MAX_LENGTH) {
+      return NextResponse.json({ error: "Characters context is invalid or too long." }, { status: 400 });
+    }
+    try {
+      const parsed = JSON.parse(payload.charactersContext);
+      if (!Array.isArray(parsed) || parsed.some((c: unknown) => !isRecord(c) || typeof c.name !== "string")) {
+        throw new Error("Invalid characters context format");
+      }
+    } catch {
+      return NextResponse.json({ error: "Characters context must be valid JSON array of characters." }, { status: 400 });
+    }
+    charactersContext = payload.charactersContext;
+  }
   const messages: ChatMessage[] = [];
   let total = 0;
   for (const message of payload.messages) {
@@ -282,7 +310,9 @@ export async function POST(request: Request) {
         : storyboardHelpSystemPrompt(storyboardContext)
       : workflowContext
         ? workflowHelpSystemPrompt(workflowContext)
-        : OLLAMA_CHAT_SYSTEM_PROMPT;
+        : charactersContext
+          ? charactersSystemPrompt(charactersContext)
+          : OLLAMA_CHAT_SYSTEM_PROMPT;
   let content: string;
   try {
     content = await requestOllamaChat(payload.model, messages, systemPrompt, request.signal);

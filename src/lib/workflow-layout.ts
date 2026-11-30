@@ -48,7 +48,7 @@ function connectedComponents(nodes: Node[], edges: Edge[], groupMembers: string[
   return components;
 }
 
-function layoutComponent(nodes: Node[], edges: Edge[], startY: number) {
+function layoutComponent(nodes: Node[], edges: Edge[], start: number, direction: "horizontal" | "vertical") {
   const nodeIds = new Set(nodes.map((node) => node.id));
   const outgoing = new Map(nodes.map((node) => [node.id, [] as string[]]));
   const incomingCount = new Map(nodes.map((node) => [node.id, 0]));
@@ -87,9 +87,27 @@ function layoutComponent(nodes: Node[], edges: Edge[], startY: number) {
     const dimensions = getNodeDimensions(node);
     return [node.id, {
       width: dimensions.width || 250,
-      height: dimensions.height || 180,
+      height: dimensions.height || (direction === "vertical"
+        ? node.data.type === "input/prompt" ? 240 : 500
+        : 180),
     }];
   }));
+  if (direction === "vertical") {
+    const layerWidths = layers.map((layer) => layer.reduce((width, node, index) =>
+      width + (sizes.get(node.id)?.width ?? 250) + (index ? NODE_GAP_X : 0), 0));
+    const layerHeights = layers.map((layer) => Math.max(...layer.map((node) => sizes.get(node.id)?.height ?? 180)));
+    const positions = new Map<string, { x: number; y: number }>();
+    let y = CANVAS_PADDING;
+    for (let rank = 0; rank < layers.length; rank += 1) {
+      let x = start;
+      for (const node of layers[rank]) {
+        positions.set(node.id, { x, y });
+        x += (sizes.get(node.id)?.width ?? 250) + NODE_GAP_X;
+      }
+      y += layerHeights[rank] + NODE_GAP_Y;
+    }
+    return { positions, extent: Math.max(...layerWidths) };
+  }
   const layerHeights = layers.map((layer) => layer.reduce((height, node, index) =>
     height + (sizes.get(node.id)?.height ?? 180) + (index ? NODE_GAP_Y : 0), 0));
   const componentHeight = Math.max(...layerHeights);
@@ -97,14 +115,14 @@ function layoutComponent(nodes: Node[], edges: Edge[], startY: number) {
   const positions = new Map<string, { x: number; y: number }>();
   let x = CANVAS_PADDING;
   for (let rank = 0; rank < layers.length; rank += 1) {
-    let y = startY;
+    let y = start;
     for (const node of layers[rank]) {
       positions.set(node.id, { x, y });
       y += (sizes.get(node.id)?.height ?? 180) + NODE_GAP_Y;
     }
     x += columnWidths[rank] + NODE_GAP_X;
   }
-  return { positions, height: componentHeight };
+  return { positions, extent: componentHeight };
 }
 
 export function autoLayoutWorkflow(
@@ -112,6 +130,7 @@ export function autoLayoutWorkflow(
   edges: Edge[],
   groups: CanvasGroup[],
   titleForNode: (node: Node) => string | undefined,
+  direction: "horizontal" | "vertical" = "horizontal",
 ): { nodes: Node[]; groups: CanvasGroup[] } {
   if (!nodes.length) return { nodes, groups };
 
@@ -124,9 +143,9 @@ export function autoLayoutWorkflow(
   const positions = new Map<string, { x: number; y: number }>();
   let y = CANVAS_PADDING;
   for (const component of components) {
-    const layout = layoutComponent(component, edges, y);
+    const layout = layoutComponent(component, edges, y, direction);
     for (const [id, position] of layout.positions) positions.set(id, position);
-    y += layout.height + COMPONENT_GAP_Y;
+    y += layout.extent + COMPONENT_GAP_Y;
   }
 
   const arrangedNodes = nodes.map((node) => ({

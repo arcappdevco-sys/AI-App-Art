@@ -318,6 +318,48 @@ export function createWorkflowNodes(
   return { nodes, edges };
 }
 
+export function createCharacterSheetWorkflowNodes(
+  definitions: Record<string, NodeDef>,
+  promptText: string,
+  characterId: string,
+  storyboardWorkflowId: string,
+): { nodes: Node[]; edges: Edge[] } {
+  if (!promptText.trim() || !characterId || !storyboardWorkflowId) {
+    throw new Error("A character, storyboard, and sheet prompt are required.");
+  }
+  const graph = createWorkflowNodes("google/gemini-image", definitions, { x: 100, y: 120 });
+  const prompt = graph.nodes.find((node) => node.data.type === "input/prompt");
+  const model = graph.nodes.find((node) => node.data.type === "google/gemini-image");
+  if (!prompt || !model || definitions["google/gemini-image"].outputs.image !== "image") {
+    throw new Error("The character sheet image workflow is unavailable.");
+  }
+  const previewGraph = createWorkflowNodes("output/preview", definitions, { x: 820, y: 120 });
+  const preview = previewGraph.nodes[0];
+  if (!preview || definitions["output/preview"].inputs.media !== "any") {
+    throw new Error("The character sheet preview is unavailable.");
+  }
+  return {
+    nodes: [
+      ...graph.nodes.map((node) => node.id === prompt.id
+        ? { ...node, data: { ...node.data, params: { ...(isRecord(node.data.params) ? node.data.params : {}), text: promptText } } }
+        : node.id === model.id
+          ? {
+            ...node,
+            data: {
+              ...node.data,
+              params: { ...(isRecord(node.data.params) ? node.data.params : {}), aspect_ratio: "16:9" },
+            },
+          }
+          : node),
+      { ...preview, data: { ...preview.data, characterSheetTarget: { characterId, storyboardWorkflowId } } },
+    ],
+    edges: [...graph.edges, {
+      id: `${model.id}-${preview.id}`,
+      source: model.id, sourceHandle: "image", target: preview.id, targetHandle: "media",
+    }],
+  };
+}
+
 export function createImageToVideoWorkflowNodes(
   type: string,
   definitions: Record<string, NodeDef>,

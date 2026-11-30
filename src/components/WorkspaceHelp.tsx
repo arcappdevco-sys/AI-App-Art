@@ -1,4 +1,4 @@
-type WorkspaceView = "storyboard" | "workflow" | "editor" | "compositor";
+type WorkspaceView = "storyboard" | "storyboard2" | "workflow" | "editor" | "compositor";
 
 type WorkspaceGuide = {
   title: string;
@@ -24,6 +24,15 @@ const GUIDES: Record<WorkspaceView, WorkspaceGuide> = {
       "The extracted frame can be edited with any listed image-edit model that accepts image references.",
       "Configure nodes and check the run mode and cost estimate before running; provider usage may be billed.",
       "Camera-track JSON is prompt guidance only; it does not lock a model to exact 3D motion.",
+    ],
+  },
+  storyboard2: {
+    title: "Storyboard 2",
+    steps: [
+      "Upload or paste a script in the Script node and choose Analyze with Gemini.",
+      "Character results stay in this workflow and do not change the original Storyboard cast.",
+      "Add and connect Workflow nodes; arrange the graph from top to bottom.",
+      "Cloud analysis and generation can incur provider charges.",
     ],
   },
   editor: {

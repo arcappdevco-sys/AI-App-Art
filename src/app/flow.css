@@ -1325,6 +1325,47 @@ body {
   left: auto;
 }
 
+.ff-storyboard2-workspace .ff-node {
+  position: relative;
+}
+
+.ff-storyboard2-workspace .ff-node .ff-port {
+  position: static;
+}
+
+.ff-storyboard2-workspace .ff-node .react-flow__handle-top {
+  top: 5px;
+}
+
+.ff-storyboard2-workspace .ff-node .react-flow__handle-bottom {
+  bottom: 5px;
+}
+
+.ff-storyboard-script-node,
+.ff-storyboard-review-node,
+.ff-storyboard-hero-node,
+.ff-storyboard-sheet-node,
+.ff-storyboard-turnaround-node {
+  width: 360px;
+  padding-bottom: 20px;
+}
+
+.ff-storyboard-review-character {
+  margin: 10px 10px 0;
+  padding-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.ff-storyboard-review-list {
+  max-height: 560px;
+  overflow: auto;
+}
+
+.ff-storyboard-review-character .ff-node-hint {
+  overflow-wrap: anywhere;
+}
+
 .ff-node-resize-control {
   z-index: 4;
   width: 16px;

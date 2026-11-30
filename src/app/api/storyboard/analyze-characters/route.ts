@@ -16,6 +16,7 @@ const CHARACTER_ANALYSIS_SYSTEM_PROMPT = [
   "Identify speaking or visually present story characters, including robots, machines, animals, or other non-human subjects when they have a name, unit number, or clear recurring story role.",
   "In a numbered shot list, inspect every visual/action description for named subjects even if there is no dialogue or conventional screenplay character cue.",
   "Do not omit a clearly named or central recurring subject just because it is not human or does not speak. Do not list crew or incidental unnamed extras.",
+  "DO NOT include genre labels (sci fi, fantasy, horror, etc.), mood/tone words, setting descriptions, style notes, or technical terms (camera, shot, scene, visual, audio, duration, location, etc.) as characters.",
   "Keep descriptions concise. Return an empty characters array only when the source contains no identifiable speaking or story-significant visible characters.",
 ].join(" ");
 

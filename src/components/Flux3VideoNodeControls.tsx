@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Handle, Position, useEdges, useNodes, useReactFlow, useUpdateNodeInternals } from "@xyflow/react";
+import { Handle, useEdges, useNodes, useReactFlow, useUpdateNodeInternals } from "@xyflow/react";
 import { PORT_COLORS } from "@/lib/registry";
+import { useWorkflowInputPort } from "@/components/WorkflowPortContext";
 import {
   buildFlux3VideoRequest,
   FLUX3_VIDEO_CONFIRM_ABOVE_USD,
@@ -119,9 +120,10 @@ function atlasError(value: unknown) {
 }
 
 function Port({ id, label, type }: { id: string; label: string; type: "text" | "image" | "video" }) {
+  const port = useWorkflowInputPort(id);
   return (
     <div className="ff-port ff-in ff-flux3-port">
-      <Handle type="target" position={Position.Left} id={id} style={{ background: PORT_COLORS[type] }} />
+      <Handle type="target" position={port.position} id={id} style={{ background: PORT_COLORS[type], ...(port.left ? { left: port.left } : {}) }} />
       {label}
     </div>
   );

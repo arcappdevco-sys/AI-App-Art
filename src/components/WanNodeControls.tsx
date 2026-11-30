@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Handle, Position, useEdges, useNodes, useReactFlow, useUpdateNodeInternals } from "@xyflow/react";
+import { Handle, useEdges, useNodes, useReactFlow, useUpdateNodeInternals } from "@xyflow/react";
 import { PORT_COLORS } from "@/lib/registry";
 import {
   buildWanRequest,
@@ -25,6 +25,7 @@ import {
 } from "@/lib/wan-api";
 import { deleteWanDocument, loadWanDocument, saveWanDocument } from "@/lib/wan-storage";
 import { isWanAutomaticInput, selectWanIncoming } from "@/lib/wan-connections";
+import { useWorkflowInputPort } from "@/components/WorkflowPortContext";
 
 type WanNodeControlsProps = {
   nodeId: string;
@@ -137,13 +138,14 @@ function localFile(value: unknown, fallbackName: string, fallbackType: string): 
 }
 
 function WanInputPort({ id, label, type }: { id: string; label: string; type: "text" | "image" | "video" | "audio" }) {
+  const port = useWorkflowInputPort(id);
   return (
     <div className="ff-port ff-in ff-wan-port">
       <Handle
         type="target"
-        position={Position.Left}
+        position={port.position}
         id={id}
-        style={{ background: PORT_COLORS[type] }}
+        style={{ background: PORT_COLORS[type], ...(port.left ? { left: port.left } : {}) }}
       />
       {label}
     </div>
