@@ -30,10 +30,12 @@ import { OLLAMA_PROMPT_CONTEXT_MAX_LENGTH, type OllamaPromptContextInput } from 
 import { findPromptAssistantTargets, promptAssistantTargetContext } from "@/lib/prompt-assistant-profiles";
 import { CAMERA_TRACK_JSON_EXAMPLE } from "@/lib/camera-guide";
 import StoryboardScriptNode from "@/components/StoryboardScriptNode";
+import StoryboardShotBreakdownNode from "@/components/StoryboardShotBreakdownNode";
 import StoryboardCharacterReviewNode from "@/components/StoryboardCharacterReviewNode";
+import StoryboardLocationReviewNode from "@/components/StoryboardLocationReviewNode";
 import StoryboardHeroNode from "@/components/StoryboardHeroNode";
 import StoryboardReferenceSheetNode from "@/components/StoryboardReferenceSheetNode";
-import StoryboardTurnaroundNode from "@/components/StoryboardTurnaroundNode";
+import StoryboardTurnaroundVideoNode from "@/components/StoryboardTurnaroundVideoNode";
 import { WorkflowPortContext, verticalPortOffset } from "@/components/WorkflowPortContext";
 
 export const WorkflowRunContext = createContext<{
@@ -43,11 +45,13 @@ export const WorkflowRunContext = createContext<{
   openEditor: () => void;
   openPromptChat: (context: OllamaPromptContextInput) => void;
   sendCharacterSheet: (nodeId: string, sourceUrl: string) => Promise<void>;
-  analyzeStoryboardScript: (nodeId: string) => void;
+  analyzeStoryboardScript: (nodeId: string, locationsOnly?: boolean) => void;
+  generateStoryboard2Shots: (nodeId: string) => Promise<void>;
   generateStoryboard2Hero: (nodeId: string) => Promise<void>;
   generateStoryboard2Sheet: (nodeId: string) => Promise<void>;
-  generateStoryboard2Turnaround: (nodeId: string) => Promise<void>;
+  generateStoryboard2TurnaroundVideo: (nodeId: string) => Promise<void>;
   loadStoryboard2Hero: (assetId: string) => Promise<File>;
+  loadStoryboard2Video: (assetId: string) => Promise<File>;
   projectKey: string;
   vertical: boolean;
 } | null>(null);
@@ -365,27 +369,37 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
     : d.outputs ?? {};
   if (d.type === "storyboard2/script") {
     return <StoryboardScriptNode id={id} params={d.params} running={Boolean(runControl?.isRunning)}
-      onAnalyze={(nodeId) => runControl?.analyzeStoryboardScript(nodeId)}
+      onAnalyze={(nodeId, locationsOnly) => runControl?.analyzeStoryboardScript(nodeId, locationsOnly)}
       log={typeof d.log === "string" ? d.log : ""} />;
   }
   if (d.type === "storyboard2/character-review") {
     return <StoryboardCharacterReviewNode id={id} params={d.params} outputs={d.outputs}
       running={Boolean(runControl?.isRunning)} log={typeof d.log === "string" ? d.log : ""} />;
   }
-  if (d.type === "storyboard2/hero" && runControl) {
+  if (d.type === "storyboard2/location-review") {
+    return <StoryboardLocationReviewNode id={id} params={d.params} outputs={d.outputs}
+      running={Boolean(runControl?.isRunning)} log={typeof d.log === "string" ? d.log : ""} />;
+  }
+  if (d.type === "storyboard2/shot-breakdown" && runControl) {
+    return <StoryboardShotBreakdownNode id={id} params={d.params} outputs={d.outputs} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
+      generate={runControl.generateStoryboard2Shots} />;
+  }
+  if (["storyboard2/hero", "storyboard2/location-hero"].includes(d.type) && runControl) {
     return <StoryboardHeroNode id={id} params={d.params} running={runControl.isRunning}
       status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""} generate={runControl.generateStoryboard2Hero}
-      loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+      loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} locationMode={d.type === "storyboard2/location-hero"} />;
   }
-  if (d.type === "storyboard2/reference-sheet" && runControl) {
+  if (["storyboard2/reference-sheet", "storyboard2/location-sheet"].includes(d.type) && runControl) {
     return <StoryboardReferenceSheetNode id={id} params={d.params} running={runControl.isRunning}
       status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
-      generate={runControl.generateStoryboard2Sheet} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+      generate={runControl.generateStoryboard2Sheet} loadFile={runControl.loadStoryboard2Hero}
+      projectKey={runControl.projectKey} locationMode={d.type === "storyboard2/location-sheet"} />;
   }
-  if (d.type === "storyboard2/turnaround" && runControl) {
-    return <StoryboardTurnaroundNode id={id} params={d.params} running={runControl.isRunning}
-      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
-      generate={runControl.generateStoryboard2Turnaround} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+  if (["storyboard2/turnaround", "storyboard2/turnaround-video", "storyboard2/location-video"].includes(d.type) && runControl) {
+    return <StoryboardTurnaroundVideoNode id={id} params={d.params} running={runControl.isRunning}
+      log={typeof d.log === "string" ? d.log : ""} generate={runControl.generateStoryboard2TurnaroundVideo}
+      loadFile={runControl.loadStoryboard2Video} projectKey={runControl.projectKey} locationMode={d.type === "storyboard2/location-video"} />;
   }
   const isOmniImage = d.type === "input/image" && (
     d.omniAutoCreatedFor

@@ -748,7 +748,7 @@ test("project package preserves Storyboard 2 character assets and approvals", as
     model: "gemini-2.5-flash-image", createdAt: 124,
   };
   const viewId = "character-reference:turnaround-1";
-  const projectManifest = await addMediaToProjectFolder(source, sheetManifest, {
+  const viewManifest = await addMediaToProjectFolder(source, sheetManifest, {
     id: viewId, name: "view.png", mediaKind: "image", mimeType: "image/png",
     source: { kind: "storage", storageKey: viewId }, metadata: {},
   }, new File(["view image"], "view.png", { type: "image/png" }));
@@ -756,12 +756,46 @@ test("project package preserves Storyboard 2 character assets and approvals", as
     assetId: viewId, heroAssetId: assetId, sheetAssetId: sheetId, characterSnapshot: approvedHero.characterSnapshot,
     view: "three-quarter", model: "gemini-2.5-flash-image", createdAt: 125,
   } };
+  const videoId = "turnaround-video:robot";
+  const videoManifest = await addMediaToProjectFolder(source, viewManifest, {
+    id: videoId, name: "turnaround.mp4", mediaKind: "video", mimeType: "video/mp4",
+    source: { kind: "storage", storageKey: videoId }, metadata: {},
+  }, new File(["turnaround video"], "turnaround.mp4", { type: "video/mp4" }));
+  const alternativeId = "character-reference:location-alternative";
+  const projectManifest = await addMediaToProjectFolder(source, videoManifest, {
+    id: alternativeId, name: "alternative.png", mediaKind: "image", mimeType: "image/png",
+    source: { kind: "storage", storageKey: alternativeId }, metadata: {},
+  }, new File(["alternative location"], "alternative.png", { type: "image/png" }));
+  const video = { assetId: videoId, heroAssetId: assetId, sheetAssetId: sheetId,
+    characterSnapshot: approvedHero.characterSnapshot, model: "video/veo:google/veo3.1", durationSeconds: 8, resolution: "4K" };
+  const locationReview = { sourceScript: "INT. LAB - DAY", sourceAnalysis: JSON.stringify({ locations: [
+    { name: "LAB", description: "", evidence: ["INT. LAB - DAY"], appearances: [] },
+  ] }), locations: [{ id: "lab", sourceIndexes: [0], name: "Lab", description: "Stone walls", approved: true }] };
   const workspace = {
     version: 1, activeWorkflowId: "storyboard-2", activeView: "storyboard2",
     workflows: [{ id: "storyboard-2", workspace: "storyboard2", nodes: [
       { id: "hero", data: { type: "storyboard2/hero", params: { approvedHero } } },
       { id: "sheet", data: { type: "storyboard2/reference-sheet", params: { approvedSheet } } },
       { id: "turn", data: { type: "storyboard2/turnaround", params: { approvedViews, view: "three-quarter" } } },
+      { id: "turn-video", data: { type: "storyboard2/turnaround-video", params: { videoDuration: 8, videoResolution: "4K", video } } },
+      { id: "location-review", data: { type: "storyboard2/location-review", params: { review: locationReview } } },
+      { id: "location-hero", data: { type: "storyboard2/location-hero", params: {
+        characterId: "lab", approvedHero: { assetId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 123 },
+        locationImageVersions: [
+          { assetId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 123 },
+          { assetId: alternativeId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 126 },
+        ],
+      } } },
+      { id: "location-sheet", data: { type: "storyboard2/location-sheet", params: {
+        approvedSheet: { assetId: sheetId, heroAssetId: assetId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 124 },
+      } } },
+      { id: "location-video", data: { type: "storyboard2/location-video", params: {
+        cameraMotion: "orbit", video: { ...video, cameraMotion: "orbit" },
+      } } },
+      { id: "direct-location-video", data: { type: "storyboard2/location-video", params: {
+        cameraMotion: "pan", video: { assetId: videoId, heroAssetId: assetId, characterSnapshot: "location snapshot",
+          model: "video/veo:google/veo3.1", cameraMotion: "pan" },
+      } } },
     ], edges: [] }],
   };
   await saveProjectWorkspaceState(source, projectManifest.id, workspace);
@@ -772,6 +806,8 @@ test("project package preserves Storyboard 2 character assets and approvals", as
   assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, assetId)).text(), "hero image");
   assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, sheetId)).text(), "sheet image");
   assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, viewId)).text(), "view image");
+  assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, videoId)).text(), "turnaround video");
+  assert.equal(await (await readProjectMediaAssetFile(destination, projectManifest.id, alternativeId)).text(), "alternative location");
 });
 
 test("imports a complete workspace even when media files need relinking", async () => {

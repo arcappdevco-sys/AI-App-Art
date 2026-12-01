@@ -23,6 +23,12 @@ const { POST } = require(path.join(
 const { POST: postCloudAnalysis } = require(path.join(
   __dirname, "..", "src", "app", "api", "storyboard", "analyze-characters-cloud", "route.ts",
 ));
+const { POST: postCloudShots } = require(path.join(
+  __dirname, "..", "src", "app", "api", "storyboard", "analyze-shots-cloud", "route.ts",
+));
+const { requestStoryboardGemini } = require(path.join(
+  __dirname, "..", "src", "lib", "storyboard-cloud-gemini.ts",
+));
 
 const script = [
   "INT. LAB - NIGHT",
@@ -241,8 +247,114 @@ test("cloud analysis uses Atlas Gemini and preserves validated shot appearances 
     const body = JSON.parse(calls[0].options.body);
     assert.equal(body.generationConfig.responseMimeType, "application/json");
     assert.equal(body.generationConfig.responseJsonSchema.type, "object");
+    assert.equal(body.generationConfig.maxOutputTokens, 8192);
   } finally {
     global.fetch = originalFetch;
+    if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY;
+    else process.env.ATLASCLOUD_API_KEY = previousAtlas;
+    if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGemini;
+  }
+});
+
+test("Storyboard 2 cloud analysis supports combined and location-only requests", async () => {
+  const originalFetch = global.fetch;
+  const previousAtlas = process.env.ATLASCLOUD_API_KEY;
+  const previousGemini = process.env.GEMINI_API_KEY;
+  process.env.ATLASCLOUD_API_KEY = "test-atlas";
+  delete process.env.GEMINI_API_KEY;
+  let requestBody;
+  global.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+      ...(requestBody.generationConfig.responseJsonSchema.properties.characters ? characterResponse : {}), locations: [{
+        name: "LAB", description: "", evidence: ["INT. LAB - NIGHT"],
+        appearances: [{ reference: "INT. LAB - NIGHT", evidence: "INT. LAB - NIGHT" }],
+      }],
+    }) }] } }] });
+  };
+  try {
+    const response = await postCloudAnalysis(new Request("http://localhost/api/storyboard/analyze-characters-cloud", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ script, includeLocations: true }),
+    }));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.characters[0].name, "MARA");
+    assert.equal(result.locations[0].name, "LAB");
+    assert.equal(result.locations[0].appearances[0].sceneHeading, "INT. LAB - NIGHT");
+    assert.deepEqual(requestBody.generationConfig.responseJsonSchema.required, ["characters", "locations"]);
+    assert.equal(requestBody.generationConfig.maxOutputTokens, 32768);
+    const locationOnly = await postCloudAnalysis(new Request("http://localhost/api/storyboard/analyze-characters-cloud", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ script, locationsOnly: true }),
+    }));
+    assert.equal(locationOnly.status, 200);
+    const locationResult = await locationOnly.json();
+    assert.equal(locationResult.characters, undefined);
+    assert.equal(locationResult.locations[0].name, "LAB");
+    assert.deepEqual(requestBody.generationConfig.responseJsonSchema.required, ["locations"]);
+    assert.equal(requestBody.generationConfig.maxOutputTokens, 32768);
+  } finally {
+    global.fetch = originalFetch;
+    if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY;
+    else process.env.ATLASCLOUD_API_KEY = previousAtlas;
+    if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGemini;
+  }
+});
+
+test("Gemini analysis rejects incomplete and malformed responses without accepting partial results", async () => {
+  const originalFetch = global.fetch;
+  const candidateResponse = (candidate) => Response.json({ candidates: [candidate] });
+  try {
+    global.fetch = async () => candidateResponse({ finishReason: "MAX_TOKENS", content: { parts: [
+      { text: '{"locations":[]}' },
+    ] } });
+    await assert.rejects(() => requestStoryboardGemini(script, "https://example.test", "key", "Test", "instructions", {}),
+      /output limit.*no partial result/i);
+    global.fetch = async () => candidateResponse({ finishReason: "MAX_TOKENS" });
+    await assert.rejects(() => requestStoryboardGemini(script, "https://example.test", "key", "Test", "instructions", {}),
+      /output limit/i);
+    global.fetch = async () => candidateResponse({ finishReason: "SAFETY", content: { parts: [
+      { text: '{"locations":[]}' },
+    ] } });
+    await assert.rejects(() => requestStoryboardGemini(script, "https://example.test", "key", "Test", "instructions", {}),
+      /did not complete.*SAFETY/i);
+    for (const text of ['{"locations":[{"name":"LAB",}]}', '{"locations":[{"name":"LAB']) {
+      global.fetch = async () => candidateResponse({ finishReason: "STOP", content: { parts: [{ text }] } });
+      await assert.rejects(() => requestStoryboardGemini(script, "https://example.test", "key", "Test", "instructions", {}),
+        /malformed JSON.*no partial result/i);
+    }
+    global.fetch = async () => candidateResponse({ finishReason: "STOP", content: { parts: [
+      { text: '```json\n{"locations":[]}\n```' },
+    ] } });
+    assert.deepEqual(await requestStoryboardGemini(script, "https://example.test", "key", "Test", "instructions", {}), { locations: [] });
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("location analysis reports incomplete responses and does not return partial locations", async () => {
+  const originalFetch = global.fetch;
+  const originalError = console.error;
+  const previousAtlas = process.env.ATLASCLOUD_API_KEY;
+  const previousGemini = process.env.GEMINI_API_KEY;
+  process.env.ATLASCLOUD_API_KEY = "test-atlas";
+  process.env.GEMINI_API_KEY = "test-gemini";
+  console.error = () => {};
+  global.fetch = async (url) => String(url).includes("atlascloud")
+    ? Response.json({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: '{"locations":[]}' }] } }] })
+    : Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"locations":[{"name":"LAB' }] } }] });
+  try {
+    const response = await postCloudAnalysis(new Request("http://localhost/api/storyboard/analyze-characters-cloud", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ script, locationsOnly: true }),
+    }));
+    assert.equal(response.status, 502);
+    const result = await response.json();
+    assert.match(result.error, /Location analysis failed.*Atlas Cloud.*output limit.*Google Gemini.*malformed JSON/i);
+    assert.equal(result.locations, undefined);
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalError;
     if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY;
     else process.env.ATLASCLOUD_API_KEY = previousAtlas;
     if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
@@ -276,6 +388,45 @@ test("cloud analysis reports Atlas failure and uses Google only when its key is 
     assert.match(result.previousErrors[0], /Atlas Cloud.*503/);
     assert.equal(calls.length, 2);
     assert.match(calls[1], /^https:\/\/generativelanguage\.googleapis\.com\//);
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalError;
+    if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY;
+    else process.env.ATLASCLOUD_API_KEY = previousAtlas;
+    if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousGemini;
+  }
+});
+
+test("shot breakdown uses Atlas with Google fallback and validates structured locations and shots", async () => {
+  const originalFetch = global.fetch;
+  const originalError = console.error;
+  const previousAtlas = process.env.ATLASCLOUD_API_KEY;
+  const previousGemini = process.env.GEMINI_API_KEY;
+  process.env.ATLASCLOUD_API_KEY = "test-atlas";
+  process.env.GEMINI_API_KEY = "test-gemini";
+  console.error = () => {};
+  const result = { locations: [{ name: "LAB", description: "A lab" }], shots: [{
+    number: 1, location: "LAB", characters: ["MARA"], action: "MARA enters",
+    shotType: "Wide", cameraMove: "Static", durationSeconds: null,
+  }] };
+  const calls = [];
+  global.fetch = async (url, options) => {
+    calls.push({ url: String(url), body: JSON.parse(options.body) });
+    if (calls.length === 1) return Response.json({ error: "unavailable" }, { status: 503 });
+    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(result) }] } }] });
+  };
+  try {
+    const response = await postCloudShots(new Request("http://localhost/api/storyboard/analyze-shots-cloud", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ script }),
+    }));
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.provider, "Google Gemini");
+    assert.match(payload.previousErrors[0], /Atlas Cloud.*503/);
+    assert.deepEqual(payload.shots, result.shots);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].body.generationConfig.responseJsonSchema.properties.shots.type, "array");
   } finally {
     global.fetch = originalFetch;
     console.error = originalError;

@@ -108,7 +108,7 @@ function imageHandleForTask(def: NodeDef, handle: string, task: string) {
   return !condition || (condition.param === "task" && condition.value === task);
 }
 
-function durationChoices(
+export function getVideoDurationChoices(
   type: string,
   def: NodeDef,
   params: Record<string, unknown>,
@@ -178,7 +178,7 @@ export function getStoryboardVideoParamOverrides(
 
   if (typeof targetDuration === "number" && Number.isFinite(targetDuration) && targetDuration > 0) {
     const durationParam = def.params.find((param) => param.key === "duration");
-    let options = durationChoices(type, def, params);
+    let options = getVideoDurationChoices(type, def, params);
     if (type === "video/google-omni") {
       const maximum = params.model === OMNI_MODELS["Gemini Omni 1.2 Flash"] && !settings.hasLastFrame ? 15 : 10;
       options = options.filter((duration) => duration <= maximum);
@@ -316,6 +316,19 @@ export function createWorkflowNodes(
     });
   }
   return { nodes, edges };
+}
+
+export function availableStoryboardPosition(nodes: Node[], preferred: { x: number; y: number }) {
+  const width = 360;
+  const height = 600;
+  let x = preferred.x;
+  while (nodes.some((node) => {
+    const nodeWidth = node.measured?.width ?? node.width ?? 360;
+    const nodeHeight = node.measured?.height ?? node.height ?? 500;
+    return x < node.position.x + nodeWidth + 80 && x + width + 80 > node.position.x
+      && preferred.y < node.position.y + nodeHeight + 80 && preferred.y + height + 80 > node.position.y;
+  })) x += width + 140;
+  return { x, y: preferred.y };
 }
 
 export function createCharacterSheetWorkflowNodes(

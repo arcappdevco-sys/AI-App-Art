@@ -15,7 +15,9 @@ import { normalizeStoryboardCharacterAnalysis } from "./storyboard-character-ana
 import { approvedCharacterOutput } from "./storyboard2-character-review";
 import { approvedHeroOutput } from "./storyboard2-hero";
 import { approvedSheetOutput } from "./storyboard2-sheet";
-import { approvedTurnaroundOutput } from "./storyboard2-turnaround";
+import { savedShotBreakdown } from "./storyboard2-shot-breakdown";
+import { approvedLocationOutput, normalizeLocationAnalysis } from "./storyboard2-location-review";
+import { approvedLocationHeroOutput } from "./storyboard2-location-assets";
 import {
   extractVfxFrame,
   VFX_EXTRACT_FRAME_NODE_TYPE,
@@ -28,23 +30,47 @@ fal.config({ proxyUrl: "/api/fal/proxy" });
 
 const storyboardScript: NodeDef = {
   type: "storyboard2/script",
-  label: "Script and characters",
+  label: "Script, characters and locations",
   category: "Input",
   inputs: {},
-  outputs: { script: "text", characters: "text" },
+  outputs: { script: "text", characters: "text", locations: "text" },
   params: [
     { key: "script", label: "Script", kind: "textarea", default: "" },
     { key: "fileName", label: "File", kind: "text", default: "" },
     { key: "analysis", label: "Character analysis", kind: "text", default: "" },
+    { key: "locationAnalysis", label: "Location analysis", kind: "text", default: "" },
   ],
   execute: async ({ params }) => {
     const script = typeof params.script === "string" ? params.script : "";
     const analysis = typeof params.analysis === "string" ? params.analysis : "";
     if (!script.trim()) throw new Error("Upload or paste a script first.");
-    if (!analysis) throw new Error("Analyze the script's characters before running this workflow.");
-    const characters = normalizeStoryboardCharacterAnalysis(JSON.parse(analysis), script);
-    return { script, characters: JSON.stringify(characters) };
+    const locationAnalysis = typeof params.locationAnalysis === "string" ? params.locationAnalysis : "";
+    const characters = analysis ? JSON.stringify(normalizeStoryboardCharacterAnalysis(JSON.parse(analysis), script)) : "";
+    const locations = locationAnalysis ? JSON.stringify(normalizeLocationAnalysis(JSON.parse(locationAnalysis), script)) : "";
+    return { script, characters, locations };
   },
+};
+
+const storyboardLocationReview: NodeDef = {
+  type: "storyboard2/location-review",
+  label: "Location review",
+  category: "Assistant",
+  inputs: { script: "text", locations: "text" },
+  outputs: { locations: "text" },
+  params: [{ key: "review", label: "Location review", kind: "text", default: null }],
+  execute: async ({ inputs, params }) => ({
+    locations: JSON.stringify(approvedLocationOutput(params.review, inputs.script, inputs.locations)),
+  }),
+};
+
+const storyboardShotBreakdown: NodeDef = {
+  type: "storyboard2/shot-breakdown",
+  label: "Shot breakdown",
+  category: "Assistant",
+  inputs: { script: "text" },
+  outputs: { breakdown: "text" },
+  params: [],
+  execute: async ({ inputs, params }) => ({ breakdown: JSON.stringify(savedShotBreakdown(params, inputs.script)) }),
 };
 
 const storyboardCharacterReview: NodeDef = {
@@ -89,16 +115,38 @@ const storyboardSheet: NodeDef = {
 
 const storyboardTurnaround: NodeDef = {
   type: "storyboard2/turnaround",
-  label: "Character turnaround",
+  label: "360 turnaround video",
   category: "Assistant",
   inputs: { sheet: "image" },
-  outputs: { image: "image" },
-  params: [
-    { key: "view", label: "View", kind: "text", default: "three-quarter" },
-    { key: "model", label: "Model", kind: "text", default: "gemini-2.5-flash-image" },
-    { key: "aspectRatio", label: "Aspect ratio", kind: "text", default: "3:4" },
-  ],
-  execute: async ({ inputs, params }) => ({ image: approvedTurnaroundOutput(params, inputs.sheet) }),
+  outputs: {},
+  params: [{ key: "videoModel", label: "Video model", kind: "text", default: "" }],
+  execute: async () => ({}),
+};
+
+const storyboardTurnaroundVideo: NodeDef = {
+  type: "storyboard2/turnaround-video",
+  label: "360 turnaround video",
+  category: "Assistant",
+  inputs: { sheet: "image" },
+  outputs: {},
+  params: [{ key: "videoModel", label: "Video model", kind: "text", default: "" }],
+  execute: async () => ({}),
+};
+
+const storyboardLocationHero: NodeDef = {
+  ...storyboardHero, type: "storyboard2/location-hero", label: "Location image",
+  inputs: { locations: "text" },
+  params: storyboardHero.params.map((param) => param.key === "aspectRatio" ? { ...param, default: "16:9" } : param),
+  execute: async ({ inputs, params }) => ({ image: approvedLocationHeroOutput(params, inputs.locations) }),
+};
+
+const storyboardLocationSheet: NodeDef = {
+  ...storyboardSheet, type: "storyboard2/location-sheet", label: "Location reference sheet",
+};
+
+const storyboardLocationVideo: NodeDef = {
+  ...storyboardTurnaroundVideo, type: "storyboard2/location-video", label: "360 location video",
+  params: [...storyboardTurnaroundVideo.params, { key: "cameraMotion", label: "Camera movement", kind: "text", default: "pan" }],
 };
 
 async function callFal(endpoint: string, input: Record<string, unknown>, log: (m: string) => void, signal?: AbortSignal) {
@@ -1242,7 +1290,7 @@ const flux3Video: NodeDef = {
 
 export const registry: Record<string, NodeDef> = Object.fromEntries(
   [
-    prompt, number, image, videoInput, storyboardScript, storyboardCharacterReview, storyboardHero, storyboardSheet, storyboardTurnaround, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
+    prompt, number, image, videoInput, storyboardScript, storyboardShotBreakdown, storyboardCharacterReview, storyboardLocationReview, storyboardHero, storyboardSheet, storyboardTurnaround, storyboardTurnaroundVideo, storyboardLocationHero, storyboardLocationSheet, storyboardLocationVideo, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
     seedanceVideo, klingVideo, veoVideo, googleOmniVideo, wanVideo, miniMaxVideo, flux3Image, flux3Video,
     vfxExtractFrame, vfxLightingReference, vfxVideoRefine, preview,
   ].map((d) => [d.type, d])

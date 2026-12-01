@@ -162,7 +162,7 @@ function normalizeText(value: string) {
   return value.trim().replace(/\s+/g, " ").toLocaleLowerCase();
 }
 
-function sourceContains(script: string, excerpt: string) {
+export function sourceContains(script: string, excerpt: string) {
   return normalizeText(script).includes(normalizeText(excerpt));
 }
 
@@ -175,7 +175,7 @@ function readStringArray(value: unknown, maximumItems: number, maximumLength: nu
     .map((item) => item.trim());
 }
 
-function parseAppearance(value: unknown, script: string): StoryboardCharacterAppearance {
+export function parseAppearance(value: unknown, script: string): StoryboardCharacterAppearance {
   if (!isRecord(value) || typeof value.evidence !== "string"
     || !value.evidence.trim() || value.evidence.length > 1000) {
     throw new Error("Character analysis contains an invalid appearance reference.");

@@ -86,11 +86,16 @@ import {
   buildHeroPrompt, connectedHeroCharacters, HERO_MODELS, HERO_RATIOS, heroCharacterSnapshot, parseHeroAsset,
 } from "@/lib/storyboard2-hero";
 import { buildReferenceSheetPrompt, connectedSheetSource, parseSheetAsset, SHEET_MODELS } from "@/lib/storyboard2-sheet";
+import { connectedTurnaroundSource } from "@/lib/storyboard2-turnaround";
+import { TURNAROUND_VIDEO_MODELS, turnaroundVideoRequest, turnaroundVideoRequestForPrompt, turnaroundVideoSettings } from "@/lib/storyboard2-turnaround-video";
 import {
-  buildTurnaroundPrompt, connectedTurnaroundSource, turnaroundAssetForView, turnaroundView,
-} from "@/lib/storyboard2-turnaround";
+  appendLocationImageVersion, buildLocationHeroPrompt, buildLocationSheetPrompt, buildLocationVideoPrompt, connectedLocationHeroes,
+  connectedLocationSheetSource, connectedLocationVideoSource, locationImageVersions, locationVideoMotion,
+} from "@/lib/storyboard2-location-assets";
+import { normalizeShotBreakdown, verifyNumberedShots } from "@/lib/storyboard2-shot-breakdown";
 import { inspectImageDataUrlMetadata } from "@/lib/project-media-browser";
 import { normalizeStoryboardCharacterAnalysis } from "@/lib/storyboard-character-analysis";
+import { normalizeLocationAnalysis } from "@/lib/storyboard2-location-review";
 import {
   createUnknownMediaAssetMetadata,
   workflowOutputMediaId,
@@ -651,6 +656,14 @@ export default function Page() {
       throw new Error("The project changed while loading this hero image.");
     }
     if (!file.type.startsWith("image/")) throw new Error("The saved hero is not an image.");
+    return file;
+  }, []);
+  const loadStoryboard2Video = useCallback(async (assetId: string) => {
+    const session = projectSessionRef.current;
+    const file = await loadCharacterReferenceFile(assetId, session);
+    if ((projectSessionRef.current?.sessionKey ?? null) !== (session?.sessionKey ?? null)) {
+      throw new Error("The project changed while loading the turnaround video.");
+    }
     return file;
   }, []);
   const registerEditorSaveHandler = useCallback((handler: (() => Promise<void>) | null) => {
@@ -1638,7 +1651,7 @@ export default function Page() {
       );
       const sessionAtStart = projectSessionRef.current;
       graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
-        if (node.type !== "storyboard2/hero" || (referenceScopeIds && !referenceScopeIds.has(node.id))
+        if (!["storyboard2/hero", "storyboard2/location-hero"].includes(node.type) || (referenceScopeIds && !referenceScopeIds.has(node.id))
           || !node.params.approvedHero) return node;
         const asset = parseHeroAsset(node.params.approvedHero);
         const file = await loadCharacterReferenceFile(asset.assetId, sessionAtStart);
@@ -1649,9 +1662,9 @@ export default function Page() {
         return { ...node, params: { ...node.params, resolvedHeroImage: image } };
       }));
       graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
-        if (node.type !== "storyboard2/reference-sheet" || (referenceScopeIds && !referenceScopeIds.has(node.id))
+        if (!["storyboard2/reference-sheet", "storyboard2/location-sheet"].includes(node.type) || (referenceScopeIds && !referenceScopeIds.has(node.id))
           || !node.params.approvedSheet) return node;
-        const source = connectedSheetSource(node.id, nodes, edges);
+        const source = (node.type === "storyboard2/location-sheet" ? connectedLocationSheetSource : connectedSheetSource)(node.id, nodes, edges);
         const asset = parseSheetAsset(node.params.approvedSheet);
         const file = await loadCharacterReferenceFile(asset.assetId, sessionAtStart);
         const image = await storyboardReferenceImageDataUrl(file);
@@ -1660,21 +1673,6 @@ export default function Page() {
         }
         return { ...node, params: { ...node.params, resolvedSheetImage: image,
           sourceHeroAssetId: source.asset.assetId, sourceHeroSnapshot: source.asset.characterSnapshot } };
-      }));
-      graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
-        if (node.type !== "storyboard2/turnaround" || (referenceScopeIds && !referenceScopeIds.has(node.id))) return node;
-        const view = turnaroundView(node.params.view);
-        const asset = turnaroundAssetForView(node.params.approvedViews, view);
-        if (!asset) return node;
-        const source = connectedTurnaroundSource(node.id, nodes, edges);
-        const file = await loadCharacterReferenceFile(asset.assetId, sessionAtStart);
-        const image = await storyboardReferenceImageDataUrl(file);
-        if ((projectSessionRef.current?.sessionKey ?? null) !== (sessionAtStart?.sessionKey ?? null)) {
-          throw new Error("The project changed while loading an approved turnaround view.");
-        }
-        return { ...node, params: { ...node.params, resolvedTurnaroundImage: image,
-          sourceHeroAssetId: source.asset.assetId, sourceSheetAssetId: source.sheet.assetId,
-          sourceCharacterSnapshot: source.asset.characterSnapshot } };
       }));
     } catch (error) {
       alert(error instanceof Error ? error.message : "Could not resolve a storyboard or character reference.");
@@ -1721,7 +1719,7 @@ export default function Page() {
         onStatus: (id, status: NodeStatus, info) =>
           patch(id, info === undefined ? { status } : { status, log: info }),
         onOutput: (id, outputs) => {
-          if (!["storyboard2/hero", "storyboard2/reference-sheet", "storyboard2/turnaround"].includes(
+          if (!["storyboard2/hero", "storyboard2/reference-sheet", "storyboard2/turnaround", "storyboard2/location-hero", "storyboard2/location-sheet"].includes(
             graph.nodes.find((node) => node.id === id)?.type ?? "",
           )) patch(id, { outputs });
         },
@@ -2038,13 +2036,18 @@ export default function Page() {
     setActiveView(view);
   };
 
-  const analyzeStoryboardScript = async (nodeId: string) => {
+  const analyzeStoryboardScript = async (nodeId: string, locationsOnly = false) => {
     if (runInProgress.current) return;
     const node = groupFlowRef.current?.getNodes().find((item) => item.id === nodeId);
     const params = isRecord(node?.data.params) ? node.data.params : {};
     const script = typeof params.script === "string" ? params.script : "";
     if (!script.trim()) return;
-    if (!window.confirm("Send this script to Gemini via Atlas Cloud, or Google Gemini if Atlas fails? Provider charges may apply.")) return;
+    const previousAnalysis = typeof params.analysis === "string" ? params.analysis : "";
+    if (locationsOnly && !previousAnalysis) {
+      patch(nodeId, { status: "error", log: "Analyze characters first, or analyze characters and locations together." });
+      return;
+    }
+    if (!window.confirm(`Send this script to Gemini via Atlas Cloud, or Google Gemini if Atlas fails, to identify ${locationsOnly ? "locations without changing character analysis" : "characters and locations"}? Provider charges may apply, including for unsuccessful requests; longer responses may cost more.${!locationsOnly && previousAnalysis ? " Reanalysis may make existing character reviews and references inactive; their edits and saved media will be preserved." : ""}${params.locationAnalysis ? " Existing location reviews may also become inactive." : ""}`)) return;
     const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
     const workflowId = activeWorkflowIdRef.current;
     runInProgress.current = true;
@@ -2054,12 +2057,13 @@ export default function Page() {
     try {
       const response = await fetch("/api/storyboard/analyze-characters-cloud", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script }), signal: abort.current.signal,
+        body: JSON.stringify({ script, includeLocations: true, locationsOnly }), signal: abort.current.signal,
       });
       const result: unknown = await response.json();
       if (!response.ok) throw new Error(isRecord(result) && typeof result.error === "string"
-        ? result.error : `Cloud character analysis failed (${response.status}).`);
-      const analysis = JSON.stringify(normalizeStoryboardCharacterAnalysis(result, script));
+        ? result.error : `Cloud script analysis failed (${response.status}).`);
+      const analysis = locationsOnly ? previousAnalysis : JSON.stringify(normalizeStoryboardCharacterAnalysis(result, script));
+      const locationAnalysis = JSON.stringify(normalizeLocationAnalysis(result, script));
       const provider = isRecord(result) && typeof result.provider === "string" ? result.provider : "Gemini";
       const errors = isRecord(result) && Array.isArray(result.previousErrors)
         ? result.previousErrors.filter((item): item is string => typeof item === "string") : [];
@@ -2069,13 +2073,14 @@ export default function Page() {
       }
       setNodes((current) => current.map((item) => {
         const currentParams = isRecord(item.data.params) ? item.data.params : {};
-        if (item.id !== nodeId || currentParams.script !== script) return item;
+        if (item.id !== nodeId || currentParams.script !== script
+          || (locationsOnly && currentParams.analysis !== previousAnalysis)) return item;
         return {
           ...item,
           data: {
             ...item.data,
-            params: { ...currentParams, analysis, provider: [...errors, `Analysis completed with ${provider}.`].join(" ") },
-            outputs: { script, characters: analysis },
+            params: { ...currentParams, analysis, locationAnalysis, provider: [...errors, `Analysis completed with ${provider}.`].join(" ") },
+            outputs: { script, characters: analysis, locations: locationAnalysis },
             status: "done", log: "",
           },
         };
@@ -2083,6 +2088,72 @@ export default function Page() {
       cache.current.clear();
     } catch (caught) {
       patch(nodeId, { status: "error", log: caught instanceof Error ? caught.message : "Character analysis failed." });
+    } finally {
+      abort.current = null;
+      runInProgress.current = false;
+      setIsRunning(false);
+    }
+  };
+
+  const generateStoryboard2Shots = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    const flow = groupFlowRef.current;
+    const node = flow?.getNode(nodeId);
+    const edge = flow?.getEdges().find((item) => item.target === nodeId && item.targetHandle === "script");
+    const source = edge ? flow?.getNode(edge.source) : undefined;
+    if (!flow || node?.data.type !== "storyboard2/shot-breakdown" || !isRecord(node.data.params)
+      || edge?.sourceHandle !== "script" || source?.data.type !== "storyboard2/script" || !isRecord(source.data.params)
+      || typeof source.data.params.script !== "string" || !source.data.params.script.trim()) {
+      patch(nodeId, { status: "error", log: "Connect a script with text before generating a shot breakdown." });
+      return;
+    }
+    const script = source.data.params.script;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    const workflowId = activeWorkflowIdRef.current;
+    if (!window.confirm(`Send this script to Gemini via Atlas Cloud, or Google Gemini if Atlas fails? Provider charges may apply.${node.data.params.breakdown ? " This replaces the existing shot breakdown." : ""}`)) return;
+    runInProgress.current = true;
+    setIsRunning(true);
+    const controller = new AbortController();
+    abort.current = controller;
+    patch(nodeId, { status: "running", log: "Analyzing shots and locations…" });
+    try {
+      const response = await fetch("/api/storyboard/analyze-shots-cloud", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script }), signal: controller.signal,
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) throw new Error(isRecord(result) && typeof result.error === "string"
+        ? result.error : `Shot breakdown failed (${response.status}).`);
+      const breakdown = normalizeShotBreakdown(result);
+      verifyNumberedShots(breakdown, script);
+      const provider = isRecord(result) && typeof result.provider === "string" ? result.provider : "Gemini";
+      const failures = isRecord(result) && Array.isArray(result.previousErrors)
+        ? result.previousErrors.filter((item): item is string => typeof item === "string") : [];
+      controller.signal.throwIfAborted();
+      const currentFlow = groupFlowRef.current;
+      const currentEdge = currentFlow?.getEdges().find((item) => item.target === nodeId && item.targetHandle === "script");
+      const currentSource = currentEdge ? currentFlow?.getNode(currentEdge.source) : undefined;
+      const currentNode = currentFlow?.getNode(nodeId);
+      if (activeWorkflowIdRef.current !== workflowId || (projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+        || currentNode?.data.type !== "storyboard2/shot-breakdown" || currentEdge?.source !== source.id
+        || currentEdge.sourceHandle !== "script" || currentSource?.data.type !== "storyboard2/script"
+        || !isRecord(currentSource.data.params) || currentSource.data.params.script !== script) {
+        throw new Error("The project, workflow, or script changed during analysis. Generate the breakdown again.");
+      }
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, sourceScript: script, breakdown,
+          provider: [...failures, `Analysis completed with ${provider}.`].join(" ") },
+          outputs: { breakdown: JSON.stringify(breakdown) }, status: "done", log: "" } }
+        : item));
+      cache.current.clear();
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "Could not generate the shot breakdown.";
+      if (activeWorkflowIdRef.current === workflowId && groupFlowRef.current?.getNode(nodeId)) {
+        patch(nodeId, { status: "error", log: message });
+      } else {
+        setStorageStatus("Unable to save shot breakdown");
+        setStorageError(message);
+      }
     } finally {
       abort.current = null;
       runInProgress.current = false;
@@ -2099,11 +2170,13 @@ export default function Page() {
     try {
       const flow = groupFlowRef.current;
       const node = flow?.getNode(nodeId);
-      if (!flow || node?.data.type !== "storyboard2/hero" || !isRecord(node.data.params)) {
+      if (!flow || !node || !["storyboard2/hero", "storyboard2/location-hero"].includes(String(node.data.type)) || !isRecord(node.data.params)) {
         throw new Error("Hero image node not found.");
       }
+      const locationMode = node.data.type === "storyboard2/location-hero";
+      const nodeType = node.data.type;
       const params = node.data.params;
-      const characters = connectedHeroCharacters(nodeId, flow.getNodes(), flow.getEdges());
+      const characters = (locationMode ? connectedLocationHeroes : connectedHeroCharacters)(nodeId, flow.getNodes(), flow.getEdges());
       const character = characters.find((item) => item.id === params.characterId);
       if (!character) throw new Error("Select an approved character first.");
       const model = HERO_MODELS.find((item) => item.id === params.model);
@@ -2113,20 +2186,21 @@ export default function Page() {
       }
       const aspectRatio = params.aspectRatio;
       const style = params.style;
-      const prompt = buildHeroPrompt(character, style);
+      const prompt = (locationMode ? buildLocationHeroPrompt : buildHeroPrompt)(character, style);
       const snapshot = heroCharacterSnapshot(character);
-      if (!window.confirm(`Generate a hero for ${character.name} using ${model.label}? The character description and visual style will be sent to that provider and charges may apply.${params.candidateHero ? " This replaces the displayed candidate; the approved hero is kept." : ""}`)) return;
+      if (locationMode) locationImageVersions(params);
+      if (!window.confirm(`Generate ${locationMode ? "a location image" : "a hero"} for ${character.name} using ${model.label}? The ${locationMode ? "location" : "character"} description and visual style will be sent to that provider and charges may apply.${locationMode ? " Existing location images will be kept." : params.candidateHero ? " This replaces the displayed candidate; the approved image is kept." : ""}`)) return;
       const checkTarget = () => {
         const currentFlow = groupFlowRef.current;
         const current = currentFlow?.getNode(nodeId);
         if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
           || activeWorkflowIdRef.current !== workflowId || !currentFlow
-          || current?.data.type !== "storyboard2/hero" || !isRecord(current.data.params)
+          || !current || current.data.type !== nodeType || !isRecord(current.data.params)
           || current.data.params.characterId !== character.id || current.data.params.model !== model.id
           || current.data.params.aspectRatio !== aspectRatio || current.data.params.style !== style) {
           throw new Error("The project, workflow, or hero settings changed. Please generate again.");
         }
-        const currentCharacter = connectedHeroCharacters(nodeId, currentFlow.getNodes(), currentFlow.getEdges())
+        const currentCharacter = (locationMode ? connectedLocationHeroes : connectedHeroCharacters)(nodeId, currentFlow.getNodes(), currentFlow.getEdges())
           .find((item) => item.id === character.id);
         if (!currentCharacter || heroCharacterSnapshot(currentCharacter) !== snapshot) {
           throw new Error("The character changed or lost approval while the image was generating.");
@@ -2176,8 +2250,12 @@ export default function Page() {
       controller.signal.throwIfAborted();
       checkTarget();
       const candidateHero = { assetId, characterSnapshot: snapshot, model: model.id, createdAt: Date.now() };
+      const currentParams = groupFlowRef.current?.getNode(nodeId)?.data.params;
+      if (!isRecord(currentParams)) throw new Error("The image node is no longer available.");
+      const versions = locationMode ? appendLocationImageVersion(currentParams, candidateHero) : null;
       setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
-        ? { ...item, data: { ...item.data, params: { ...item.data.params, candidateHero },
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, candidateHero,
+          ...(versions ? { locationImageVersions: versions } : {}) },
           outputs: {}, status: "done", log: "" } }
         : item));
       cache.current.clear();
@@ -2210,30 +2288,32 @@ export default function Page() {
     try {
       const flow = groupFlowRef.current;
       const node = flow?.getNode(nodeId);
-      if (!flow || node?.data.type !== "storyboard2/reference-sheet" || !isRecord(node.data.params)) {
+      if (!flow || !node || !["storyboard2/reference-sheet", "storyboard2/location-sheet"].includes(String(node.data.type)) || !isRecord(node.data.params)) {
         throw new Error("Reference sheet node not found.");
       }
+      const locationMode = node.data.type === "storyboard2/location-sheet";
+      const nodeType = node.data.type;
       const params = node.data.params;
-      const source = connectedSheetSource(nodeId, flow.getNodes(), flow.getEdges());
+      const source = (locationMode ? connectedLocationSheetSource : connectedSheetSource)(nodeId, flow.getNodes(), flow.getEdges());
       const model = SHEET_MODELS.find((item) => item.id === params.model);
       if (!model) throw new Error("Choose a supported reference-conditioned image model.");
       if (typeof params.aspectRatio !== "string" || !HERO_RATIOS.some((ratio) => ratio === params.aspectRatio)) {
         throw new Error("Choose a supported reference sheet aspect ratio.");
       }
       const aspectRatio = params.aspectRatio;
-      const prompt = buildReferenceSheetPrompt(source.character);
+      const prompt = (locationMode ? buildLocationSheetPrompt : buildReferenceSheetPrompt)(source.character);
       const snapshot = heroCharacterSnapshot(source.character);
-      if (!window.confirm(`Generate a reference sheet for ${source.character.name} using ${model.label}? The approved hero image and character description will be sent to that provider and charges may apply.${params.candidateSheet ? " This replaces the displayed candidate; the approved sheet is kept." : ""}`)) return;
+      if (!window.confirm(`Generate a reference sheet for ${source.character.name} using ${model.label}? The approved ${locationMode ? "location image and description" : "hero image and character description"} will be sent to that provider and charges may apply.${params.candidateSheet ? " This replaces the displayed candidate; the approved sheet is kept." : ""}`)) return;
       const checkTarget = () => {
         const currentFlow = groupFlowRef.current;
         const current = currentFlow?.getNode(nodeId);
         if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
           || activeWorkflowIdRef.current !== workflowId || !currentFlow
-          || current?.data.type !== "storyboard2/reference-sheet" || !isRecord(current.data.params)
+          || !current || current.data.type !== nodeType || !isRecord(current.data.params)
           || current.data.params.model !== model.id || current.data.params.aspectRatio !== aspectRatio) {
           throw new Error("The project, workflow, or reference sheet settings changed. Please generate again.");
         }
-        const latest = connectedSheetSource(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
+        const latest = (locationMode ? connectedLocationSheetSource : connectedSheetSource)(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
         if (latest.heroNodeId !== source.heroNodeId || latest.asset.assetId !== source.asset.assetId
           || heroCharacterSnapshot(latest.character) !== snapshot) {
           throw new Error("The hero or character changed while the reference sheet was generating.");
@@ -2303,108 +2383,119 @@ export default function Page() {
     }
   };
 
-  const generateStoryboard2Turnaround = async (nodeId: string) => {
+  const generateStoryboard2TurnaroundVideo = async (nodeId: string) => {
     if (runInProgress.current) return;
-    let generated = false;
     let started = false;
+    let generated = false;
+    let predictionId = "";
     const workflowId = activeWorkflowIdRef.current;
-    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    const session = projectSessionRef.current;
+    const sessionKey = session?.sessionKey ?? "local";
     try {
       const flow = groupFlowRef.current;
       const node = flow?.getNode(nodeId);
-      if (!flow || node?.data.type !== "storyboard2/turnaround" || !isRecord(node.data.params)) {
-        throw new Error("Turnaround node not found.");
+      if (!flow || !["storyboard2/turnaround", "storyboard2/turnaround-video", "storyboard2/location-video"].includes(String(node?.data.type))
+        || !node || !isRecord(node.data.params)) {
+        throw new Error("Turnaround video node not found.");
       }
-      const params = node.data.params;
-      const source = connectedTurnaroundSource(nodeId, flow.getNodes(), flow.getEdges());
-      const model = SHEET_MODELS.find((item) => item.id === params.model);
-      if (!model) throw new Error("Choose a supported reference-conditioned image model.");
-      if (typeof params.aspectRatio !== "string" || !HERO_RATIOS.some((ratio) => ratio === params.aspectRatio)) {
-        throw new Error("Choose a supported turnaround aspect ratio.");
-      }
-      const aspectRatio = params.aspectRatio;
-      const view = turnaroundView(params.view);
-      const previousCandidate = turnaroundAssetForView(params.candidateViews, view);
-      const prompt = buildTurnaroundPrompt(source.character, view);
+      if (!workflowId) throw new Error("Save or select a workflow before generating a turnaround.");
+      const locationMode = node.data.type === "storyboard2/location-video";
+      const nodeType = node.data.type;
+      const source = (locationMode ? connectedLocationVideoSource : connectedTurnaroundSource)(nodeId, flow.getNodes(), flow.getEdges());
+      const motion = locationMode ? locationVideoMotion(node.data.params.cameraMotion) : null;
+      const selectedModel = node.data.params.videoModel;
+      const model = TURNAROUND_VIDEO_MODELS.find((item) => item.id === selectedModel);
+      if (!model || model.unavailable) throw new Error("Choose an available video model.");
+      const selectedDuration = node.data.params.videoDuration;
+      const selectedResolution = node.data.params.videoResolution;
+      const settings = turnaroundVideoSettings(model, registry, selectedDuration, selectedResolution);
+      const cost = settings.estimate === null ? "Cost estimate unavailable" : `Estimated base cost: from ~$${settings.estimate.toFixed(3)} USD`;
       const snapshot = heroCharacterSnapshot(source.character);
-      if (!window.confirm(`Generate the ${view} turnaround view for ${source.character.name} using ${model.label}? The approved hero, reference sheet and character description will be sent to that provider and charges may apply.${previousCandidate ? " This replaces this view's displayed candidate; approved views are kept." : ""}`)) return;
+      const useSheetReference = model.mode === "references" && Boolean(source.sheet);
+      const previousJobRecord = isRecord(node.data.params.videoJob) ? node.data.params.videoJob : {};
+      const previousStatus = typeof previousJobRecord.last_status === "string" ? previousJobRecord.last_status.toLowerCase() : "";
+      const previousJob = typeof previousJobRecord.prediction_id === "string"
+        && !["completed", "succeeded", "success", "failed", "error", "cancelled"].includes(previousStatus)
+        ? previousJobRecord.prediction_id : "";
+      if (!window.confirm(`Generate a ${settings.duration}-second 360° ${locationMode ? `location video (${motion === "pan" ? "pan in place" : "orbit"})` : "turnaround"} for ${source.character.name} using ${model.label} at ${settings.resolution ?? "provider-controlled resolution"}? ${cost}, excluding resolution-dependent charges; the provider's final charge may differ.${settings.resolutionWarning ? ` ${settings.resolutionWarning}` : ""} The ${locationMode ? "location" : "character"} description and ${useSheetReference ? "approved image and reference sheet" : "approved image"} will be sent to the provider. Stopping does not cancel billing.${node.data.params.video ? " This replaces the displayed video." : ""}${previousJob ? ` A previous Atlas job (${previousJob}) may have been billed; check its status before retrying.` : ""}`)) return;
       const checkTarget = () => {
         const currentFlow = groupFlowRef.current;
         const current = currentFlow?.getNode(nodeId);
-        if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
-          || activeWorkflowIdRef.current !== workflowId || !currentFlow
-          || current?.data.type !== "storyboard2/turnaround" || !isRecord(current.data.params)
-          || current.data.params.model !== model.id || current.data.params.aspectRatio !== aspectRatio
-          || current.data.params.view !== view) {
-          throw new Error("The project, workflow, or turnaround settings changed. Please generate again.");
+        if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey || activeWorkflowIdRef.current !== workflowId
+          || !currentFlow || current?.data.type !== nodeType
+          || !current
+          || !isRecord(current.data.params) || current.data.params.videoModel !== model.id
+          || current.data.params.videoDuration !== selectedDuration || current.data.params.videoResolution !== selectedResolution
+          || (locationMode && current.data.params.cameraMotion !== motion)) {
+          throw new Error("The project, workflow or video settings changed during generation.");
         }
-        const latest = connectedTurnaroundSource(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
+        const latest = (locationMode ? connectedLocationVideoSource : connectedTurnaroundSource)(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
         if (latest.sheetNodeId !== source.sheetNodeId || latest.heroNodeId !== source.heroNodeId
-          || latest.asset.assetId !== source.asset.assetId || latest.sheet.assetId !== source.sheet.assetId
+          || latest.asset.assetId !== source.asset.assetId || latest.sheet?.assetId !== source.sheet?.assetId
           || heroCharacterSnapshot(latest.character) !== snapshot) {
-          throw new Error("The hero, reference sheet or character changed while the turnaround was generating.");
+          throw new Error("The character or approved references changed during generation.");
         }
       };
-      runInProgress.current = true;
       started = true;
+      runInProgress.current = true;
       setIsRunning(true);
       const controller = new AbortController();
       abort.current = controller;
-      patch(nodeId, { status: "running", log: "Loading approved character references…" });
-      const [heroFile, sheetFile] = await Promise.all([
-        loadCharacterReferenceFile(source.asset.assetId, projectSessionRef.current),
-        loadCharacterReferenceFile(source.sheet.assetId, projectSessionRef.current),
-      ]);
-      const [heroImage, sheetImage] = await Promise.all([
-        storyboardReferenceImageDataUrl(heroFile), storyboardReferenceImageDataUrl(sheetFile),
-      ]);
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, videoJob: null },
+          status: "running", log: "Loading character references…" } } : item));
+      const heroFile = await loadCharacterReferenceFile(source.asset.assetId, session);
+      const hero = await storyboardReferenceImageDataUrl(heroFile);
+      const sheet = useSheetReference && source.sheet
+        ? await storyboardReferenceImageDataUrl(await loadCharacterReferenceFile(source.sheet.assetId, session)) : "";
       controller.signal.throwIfAborted();
       checkTarget();
-      const definition = registry[model.nodeType];
-      if (!definition) throw new Error("The selected image provider is unavailable.");
-      const result = await definition.execute({
-        inputs: { prompt, image1: heroImage, image2: sheetImage },
-        params: { model: model.model, aspect_ratio: aspectRatio, num_images: 1 },
-        signal: controller.signal,
+      const request = locationMode
+        ? turnaroundVideoRequestForPrompt(model, registry, buildLocationVideoPrompt(source.character, motion, useSheetReference, model.mode === "references"),
+          hero, sheet, selectedDuration, selectedResolution)
+        : turnaroundVideoRequest(model, registry, source.character, hero, sheet, selectedDuration, selectedResolution);
+      const result = await request.definition.execute({
+        inputs: request.inputs, params: request.params, signal: controller.signal,
         log: (message) => patch(nodeId, { status: "running", log: message }),
+        updateParams: (job) => {
+          if (typeof job.prediction_id === "string") predictionId = job.prediction_id;
+          setNodes((current) => current.map((item) => {
+          if (item.id !== nodeId || !isRecord(item.data.params)) return item;
+          const previous = isRecord(item.data.params.videoJob) ? item.data.params.videoJob : {};
+          return { ...item, data: { ...item.data, params: { ...item.data.params, videoJob: { ...previous, ...job } } } };
+          }));
+        },
       });
       generated = true;
       controller.signal.throwIfAborted();
       checkTarget();
-      if (typeof result.image !== "string" || !result.image) throw new Error("The image provider did not return an image.");
-      patch(nodeId, { status: "running", log: "Saving turnaround view…" });
-      const blob = await resolveMediaBlob(result.image, controller.signal);
-      const { type, extension } = mediaFileType(blob, result.image);
-      if (!["image/png", "image/jpeg", "image/webp"].includes(type) || blob.size <= 0 || blob.size > 20 * 1024 * 1024) {
-        throw new Error("Turnaround images must be PNG, JPEG, or WebP files of 20 MB or less.");
+      if (typeof result.video !== "string" || !/^https?:\/\//i.test(result.video)) {
+        throw new Error("The video provider did not return a video URL.");
       }
-      const output = new File([blob], `turnaround-${view}-${source.character.id}.${extension}`, { type });
-      const dataUrl = await storyboardImageDataUrl(output);
-      const response = await fetch(dataUrl);
-      if (!response.ok) throw new Error("Could not prepare the generated turnaround image.");
-      const normalized = await response.blob();
-      const metadata = await inspectImageDataUrlMetadata(dataUrl);
+      patch(nodeId, { status: "running", log: "Saving turnaround video…" });
+      const saved = await ensureWorkflowVideoSaved(workflowId, nodeId, "turnaround", result.video,
+        `${source.character.name} ${locationMode ? "location" : "turnaround"}`, session);
       controller.signal.throwIfAborted();
       checkTarget();
-      const assetId = await saveCharacterReferenceAsset(new File([normalized], output.name, { type: normalized.type }), metadata);
+      const video = { assetId: saved.asset.id, heroAssetId: source.asset.assetId,
+        ...(source.sheet ? { sheetAssetId: source.sheet.assetId } : {}), characterSnapshot: snapshot, model: model.id, durationSeconds: settings.duration,
+        ...(settings.resolution ? { resolution: settings.resolution } : {}), ...(motion ? { cameraMotion: motion } : {}) };
+      await refreshProjectMediaAssets();
       controller.signal.throwIfAborted();
       checkTarget();
-      const candidate = { assetId, heroAssetId: source.asset.assetId, sheetAssetId: source.sheet.assetId,
-        characterSnapshot: snapshot, view, model: model.id, createdAt: Date.now() };
-      setNodes((current) => current.map((item) => {
-        if (item.id !== nodeId || !isRecord(item.data.params)) return item;
-        const views = isRecord(item.data.params.candidateViews) ? item.data.params.candidateViews : {};
-        return { ...item, data: { ...item.data, params: { ...item.data.params, candidateViews: { ...views, [view]: candidate } },
-          outputs: {}, status: "done", log: "" } };
-      }));
-      cache.current.clear();
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, video }, status: "done", log: "" } }
+        : item));
     } catch (caught) {
-      const reason = caught instanceof Error ? caught.message : "Could not generate the turnaround image.";
-      const message = generated ? `The image was generated but could not be saved: ${reason}` : reason;
+      const reason = (caught instanceof Error ? caught.message : "Could not generate the turnaround video.")
+        .replace("Use Resume checking on the node.", "Check the job with the provider before retrying.")
+        .replace("use Resume checking.", "check the job with the provider before retrying.");
+      const detail = predictionId ? `${reason} Atlas job ID: ${predictionId}.` : reason;
+      const message = generated ? `The video was generated but could not be saved: ${detail}` : detail;
       if (activeWorkflowIdRef.current === workflowId && groupFlowRef.current?.getNode(nodeId)) {
         patch(nodeId, { status: "error", log: message });
       } else {
-        setStorageStatus("Unable to save turnaround image");
+        setStorageStatus("Unable to save turnaround video");
         setStorageError(message);
       }
     } finally {
@@ -3218,12 +3309,37 @@ export default function Page() {
               <div className="ff-utility-items">
                 {activeView === "storyboard2" && group.title === "Inputs" && (
                   <button className="ff-utility-node" onClick={() => addNode("storyboard2/script")}>
-                    <span>Script and characters</span><span aria-hidden="true">+</span>
+                    <span>Script, characters and locations</span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/shot-breakdown")}>
+                    <span>Shot breakdown<small>Connect a script to plan shots and locations</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
                   <button className="ff-utility-node" onClick={() => addNode("storyboard2/character-review")}>
                     <span>Character review<small>Connect both script outputs to review a cast</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-review")}>
+                    <span>Location review<small>Connect script and locations to review places</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-hero")}>
+                    <span>Location image<small>Connect an approved location review</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-sheet")}>
+                    <span>Location reference sheet<small>Connect an approved location image</small></span><span aria-hidden="true">+</span>
+                  </button>
+                )}
+                {activeView === "storyboard2" && group.title === "Inputs" && (
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-video")}>
+                    <span>360 location video<small>Connect an approved location sheet</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
@@ -3237,8 +3353,8 @@ export default function Page() {
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/turnaround")}>
-                    <span>Character turnaround<small>Connect an approved reference sheet</small></span><span aria-hidden="true">+</span>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/turnaround-video")}>
+                    <span>360 turnaround video<small>Connect an approved reference sheet</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {group.title === "VFX" && (
@@ -3276,11 +3392,13 @@ export default function Page() {
           openEditor: () => openWorkspace("editor"),
           openPromptChat,
           sendCharacterSheet,
-          analyzeStoryboardScript: (nodeId) => { void analyzeStoryboardScript(nodeId); },
+          analyzeStoryboardScript: (nodeId, locationsOnly) => { void analyzeStoryboardScript(nodeId, locationsOnly); },
+          generateStoryboard2Shots,
           generateStoryboard2Hero,
           generateStoryboard2Sheet,
-          generateStoryboard2Turnaround,
+          generateStoryboard2TurnaroundVideo,
           loadStoryboard2Hero,
+          loadStoryboard2Video,
           projectKey: projectSession?.sessionKey ?? "local",
           vertical: activeView === "storyboard2",
         }}>

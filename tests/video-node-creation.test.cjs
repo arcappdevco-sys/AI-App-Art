@@ -12,12 +12,21 @@ require.extensions[".ts"] = (module, filename) => {
 const lib = (name) => require(path.join(__dirname, "..", "src", "lib", `${name}.ts`));
 const { registry } = lib("registry");
 const { runGraph } = lib("executor");
+const { validateWorkflow } = lib("workflow-validation");
+const { normalizeShotBreakdown, savedShotBreakdown, verifyNumberedShots } = lib("storyboard2-shot-breakdown");
 const {
   approvedCharacterOutput,
   createCharacterReview,
   parseCharacterReview,
   updateReviewedCharacter,
 } = lib("storyboard2-character-review");
+const {
+  normalizeLocationAnalysis, createLocationReview, parseLocationReview, mergeReviewedLocations, approvedLocationOutput,
+} = lib("storyboard2-location-review");
+const {
+  connectedLocationHeroes, connectedLocationSheetSource, connectedLocationVideoSource,
+  appendLocationImageVersion, locationImageVersions, buildLocationHeroPrompt, buildLocationSheetPrompt, buildLocationVideoPrompt,
+} = lib("storyboard2-location-assets");
 const {
   approvedHeroOutput,
   buildHeroPrompt,
@@ -31,9 +40,20 @@ const {
   approvedTurnaroundOutput, buildTurnaroundPrompt, connectedTurnaroundSource, turnaroundAssetForView,
 } = lib("storyboard2-turnaround");
 const {
+  TURNAROUND_VIDEO_MODELS, turnaroundVideoRequest, turnaroundVideoRequestForPrompt, turnaroundVideoSettings, parseTurnaroundVideoAsset,
+} = lib("storyboard2-turnaround-video");
+const { buildWanRequest } = lib("wan");
+const { buildMiniMaxRequest } = lib("minimax");
+const { buildFlux3VideoRequest } = lib("flux3-video");
+const { buildSeedanceRequest } = lib("seedance");
+const { buildKlingRequest } = lib("kling");
+const { buildVeoRequest } = lib("veo");
+const { buildOmniRequest } = lib("omni");
+const {
   createFirstLastFrameWorkflowNodes,
   createImageToVideoWorkflowNodes,
   createWorkflowNodes,
+  availableStoryboardPosition,
   createCharacterSheetWorkflowNodes,
   getFirstLastFrameModelOptions,
   getImageToVideoModelOptions,
@@ -41,19 +61,354 @@ const {
   videoModelTypes,
 } = lib("workflow-node-factory");
 
+test("turnaround video supports each available model and uses the correct reference inputs", () => {
+  const character = { id: "robot", name: "Robot", aliases: [], visualDescription: "A yellow robot" };
+  const imageHeader = Buffer.alloc(24);
+  imageHeader.writeUInt32BE(1024, 16);
+  imageHeader.writeUInt32BE(1024, 20);
+  const hero = `data:image/png;base64,${imageHeader.toString("base64")}`;
+  imageHeader.writeUInt32BE(768, 16);
+  const sheet = `data:image/png;base64,${imageHeader.toString("base64")}`;
+  assert.equal(new Set(TURNAROUND_VIDEO_MODELS.map((item) => item.id)).size, TURNAROUND_VIDEO_MODELS.length);
+  for (const type of videoModelTypes) assert.ok(TURNAROUND_VIDEO_MODELS.some((item) => item.type === type));
+  for (const [type, source, key] of [
+    ["video/wan-3.0", "wan", "WAN_MODELS"],
+    ["video/minimax-h3", "minimax", "MINIMAX_MODELS"],
+    ["video/seedance", "seedance", "SEEDANCE_MODELS"],
+    ["video/kling", "kling", "KLING_MODELS"],
+    ["video/veo", "veo", "VEO_MODELS"],
+    ["video/google-omni", "omni", "OMNI_MODELS"],
+  ]) {
+    assert.deepEqual(TURNAROUND_VIDEO_MODELS.filter((item) => item.type === type).map((item) => item.model),
+      Object.values(lib(source)[key]), type);
+  }
+  for (const option of TURNAROUND_VIDEO_MODELS) {
+    if (option.unavailable) {
+      assert.throws(() => turnaroundVideoRequest(option, registry, character, hero, sheet), /integrated|requires/i);
+      continue;
+    }
+    const request = turnaroundVideoRequest(option, registry, character, hero, sheet);
+    assert.match(request.inputs.prompt, /360.degree/);
+    const { inputs, params } = request;
+    const locationPrompt = buildLocationVideoPrompt(character, "orbit", option.mode === "references");
+    const locationRequest = turnaroundVideoRequestForPrompt(option, registry, locationPrompt, hero, sheet);
+    assert.equal(locationRequest.inputs.prompt, locationPrompt);
+    assert.match(locationRequest.inputs.prompt, /orbit around the location/i);
+    assert.ok(JSON.stringify(locationRequest.inputs).includes(hero));
+    assert.equal(JSON.stringify(locationRequest.inputs).includes(sheet), option.mode === "references");
+    const directPrompt = buildLocationVideoPrompt(character, "pan", false, option.mode === "references");
+    const direct = turnaroundVideoRequestForPrompt(option, registry, directPrompt, hero, "");
+    assert.ok(JSON.stringify(direct.inputs).includes(hero), option.label);
+    assert.ok(!JSON.stringify(direct.inputs).includes(sheet), option.label);
+    let directBody;
+    if (option.type === "video/wan-3.0") directBody = buildWanRequest({ params: direct.params }, {
+      prompt: direct.inputs.prompt, references: [{ type: "image", value: direct.inputs.reference_image_1 }],
+    });
+    else if (option.type === "video/minimax-h3") directBody = buildMiniMaxRequest({ params: direct.params }, {
+      prompt: direct.inputs.prompt, image: direct.inputs.image,
+      refers: (direct.inputs.references ?? []).map((value) => ({ type: "image", value })),
+    });
+    else if (option.type === "video/flux-3") directBody = buildFlux3VideoRequest({ params: direct.params }, direct.inputs);
+    else if (option.type === "video/seedance") directBody = buildSeedanceRequest({ params: direct.params }, direct.inputs);
+    else if (option.type === "video/kling") directBody = buildKlingRequest({ params: direct.params }, direct.inputs);
+    else if (option.type === "video/veo") directBody = buildVeoRequest({ params: direct.params }, direct.inputs);
+    else if (option.type === "video/google-omni") directBody = buildOmniRequest({ params: direct.params }, direct.inputs);
+    assert.deepEqual(directBody.errors ?? [], [], `${option.label} direct location image`);
+    if (option.mode === "references") {
+      assert.ok(JSON.stringify(inputs).includes(hero));
+      assert.ok(JSON.stringify(inputs).includes(sheet));
+    } else {
+      assert.ok(JSON.stringify(inputs).includes(hero));
+      assert.ok(!JSON.stringify(inputs).includes(sheet));
+    }
+    if (option.type === "video/wan-3.0") {
+      const result = buildWanRequest({ params }, { prompt: inputs.prompt, references: [
+        { type: "image", value: hero }, { type: "image", value: sheet },
+      ] });
+      assert.deepEqual(result.errors, [], option.label);
+    } else if (option.type === "video/minimax-h3") {
+      const result = buildMiniMaxRequest({ params }, { prompt: inputs.prompt, image: inputs.image,
+        refers: (inputs.references ?? []).map((value) => ({ type: "image", value })) });
+      assert.deepEqual(result.errors, [], option.label);
+    } else if (option.type === "video/flux-3") {
+      const result = buildFlux3VideoRequest({ params }, inputs);
+      assert.deepEqual(result.errors, [], option.label);
+    } else if (option.type === "video/seedance") buildSeedanceRequest({ params }, inputs);
+    else if (option.type === "video/kling") buildKlingRequest({ params }, inputs);
+    else if (option.type === "video/veo") buildVeoRequest({ params }, inputs);
+    else if (option.type === "video/google-omni") buildOmniRequest({ params }, inputs);
+  }
+  assert.throws(() => parseTurnaroundVideoAsset({ assetId: "video" }), /invalid/i);
+});
+
+test("turnaround lengths produce supported requests and match the displayed base estimate", () => {
+  const character = { id: "robot", name: "Robot", aliases: [], visualDescription: "A yellow robot" };
+  const bytes = Buffer.alloc(24);
+  bytes.writeUInt32BE(1024, 16);
+  bytes.writeUInt32BE(1024, 20);
+  const image = `data:image/png;base64,${bytes.toString("base64")}`;
+  for (const option of TURNAROUND_VIDEO_MODELS.filter((item) => !item.unavailable)) {
+    const defaults = turnaroundVideoSettings(option, registry);
+    for (const seconds of defaults.choices) {
+      const durationSettings = turnaroundVideoSettings(option, registry, seconds);
+      for (const resolution of durationSettings.resolutions.length ? durationSettings.resolutions : [null]) {
+        const settings = turnaroundVideoSettings(option, registry, seconds, resolution);
+        const { params, inputs } = turnaroundVideoRequest(option, registry, character, image, image, seconds, resolution);
+        assert.equal(Number(params.duration), seconds, option.label);
+        assert.deepEqual(params, settings.params);
+        assert.ok(settings.estimate > 0, option.label);
+        let request;
+        if (option.type === "video/wan-3.0") {
+          request = buildWanRequest({ params }, { prompt: inputs.prompt, references: [
+            { type: "image", value: image }, { type: "image", value: image },
+          ] });
+        } else if (option.type === "video/minimax-h3") {
+          request = buildMiniMaxRequest({ params }, { prompt: inputs.prompt, image: inputs.image,
+            refers: (inputs.references ?? []).map((value) => ({ type: "image", value })) });
+        } else if (option.type === "video/flux-3") request = buildFlux3VideoRequest({ params }, inputs);
+        else if (option.type === "video/seedance") request = buildSeedanceRequest({ params }, inputs);
+        else if (option.type === "video/kling") request = buildKlingRequest({ params }, inputs);
+        else if (option.type === "video/veo") request = buildVeoRequest({ params }, inputs);
+        else if (option.type === "video/google-omni") request = buildOmniRequest({ params }, inputs);
+        assert.deepEqual(request.errors ?? [], [], `${option.label}, ${seconds}s`);
+        assert.equal(Number(request.body.duration), seconds, `${option.label}, ${seconds}s`);
+        if (resolution === null) assert.equal(request.body.resolution, undefined, option.label);
+        else assert.equal(String(request.body.resolution).toLowerCase(), resolution.toLowerCase(), `${option.label}, ${seconds}s`);
+      }
+    }
+    assert.throws(() => turnaroundVideoSettings(option, registry, 999), /supported.*duration/i);
+    assert.throws(() => turnaroundVideoSettings(option, registry, undefined, "invalid"), /resolution/i);
+  }
+  const veo = TURNAROUND_VIDEO_MODELS.find((item) => item.label === "Veo 3.1 Fast");
+  assert.equal(turnaroundVideoSettings(veo, registry, 4).params.resolution, "720p");
+  assert.equal(turnaroundVideoSettings(veo, registry, 8).params.resolution, "1080p");
+  assert.deepEqual(turnaroundVideoSettings(veo, registry, 4).resolutions, ["720p"]);
+  assert.throws(() => turnaroundVideoSettings(veo, registry, 4, "1080p"), /supported resolution/i);
+  assert.throws(() => turnaroundVideoSettings(veo, registry, 6, "4K"), /supported resolution/i);
+  assert.ok(turnaroundVideoSettings(veo, registry, 8, "4K").resolutions.includes("4K"));
+  const liteVeo = TURNAROUND_VIDEO_MODELS.find((item) => item.label === "Veo 3.1 Lite");
+  assert.throws(() => turnaroundVideoSettings(liteVeo, registry, 8, "4K"), /supported resolution/i);
+  assert.equal(turnaroundVideoSettings(veo, registry, 4).estimate, 0.32);
+  const fullVeo = TURNAROUND_VIDEO_MODELS.find((item) => item.label === "Veo 3.1");
+  assert.deepEqual(turnaroundVideoSettings(fullVeo, registry).choices, [8]);
+  assert.throws(() => turnaroundVideoSettings(fullVeo, registry, 4), /supported.*duration/i);
+  const oldAsset = { assetId: "video", heroAssetId: "hero", sheetAssetId: "sheet", characterSnapshot: "{}", model: "model" };
+  assert.deepEqual(parseTurnaroundVideoAsset(oldAsset), oldAsset);
+  assert.deepEqual(parseTurnaroundVideoAsset({ ...oldAsset, resolution: "720p" }), { ...oldAsset, resolution: "720p" });
+  assert.throws(() => parseTurnaroundVideoAsset({ ...oldAsset, resolution: "" }), /invalid/i);
+});
+
 test("storyboard script node exposes its analyzed data without calling a provider during workflow execution", async () => {
   const node = registry["storyboard2/script"];
   const graph = createWorkflowNodes(node.type, registry, { x: 0, y: 0 });
   assert.equal(graph.nodes.length, 1);
-  assert.deepEqual(node.outputs, { script: "text", characters: "text" });
-  await assert.rejects(() => node.execute({ params: { script: "A robot" } }), /Analyze/);
+  assert.deepEqual(node.outputs, { script: "text", characters: "text", locations: "text" });
+  assert.deepEqual(await node.execute({ params: { script: "A robot" } }), { script: "A robot", characters: "", locations: "" });
   const analysis = JSON.stringify({ characters: [{
     name: "Robot", aliases: [], visualDescription: "", evidence: ["Robot"], appearances: [],
   }] });
   assert.deepEqual(await node.execute({ params: { script: "A Robot", analysis } }), {
-    script: "A Robot", characters: analysis,
+    script: "A Robot", characters: analysis, locations: "",
   });
   await assert.rejects(() => node.execute({ params: { script: "A bird", analysis } }), /could not be verified/i);
+});
+
+test("location review merges sources, approves edits, and rejects stale or invalid results", async () => {
+  const script = "Shot 1: ROBOT enters LAB.\nShot 2: ROBOT exits LABORATORY.";
+  const analysis = JSON.stringify(normalizeLocationAnalysis({ locations: [
+    { name: "LAB", description: "A laboratory", evidence: ["Shot 1: ROBOT enters LAB."],
+      appearances: [{ reference: "Shot 1", evidence: "Shot 1: ROBOT enters LAB." }] },
+    { name: "LABORATORY", description: "Same place", evidence: ["Shot 2: ROBOT exits LABORATORY."],
+      appearances: [{ reference: "Shot 2", evidence: "Shot 2: ROBOT exits LABORATORY." }] },
+  ] }, script));
+  const review = createLocationReview(script, analysis);
+  const [first, second] = review.locations;
+  assert.throws(() => approvedLocationOutput(review, script, analysis), /approve at least one/i);
+  const merged = mergeReviewedLocations(review, second.id, first.id);
+  assert.equal(merged.locations.length, 1);
+  assert.deepEqual(merged.locations[0].sourceIndexes, [0, 1]);
+  assert.equal(merged.locations[0].approved, false);
+  merged.locations[0].approved = true;
+  const result = approvedLocationOutput(merged, script, analysis);
+  assert.equal(result.locations[0].id, first.id);
+  assert.deepEqual(result.locations[0].appearances.map((appearance) => appearance.shotNumber), [1, 2]);
+  assert.deepEqual(result.locations[0].evidence, ["Shot 1: ROBOT enters LAB.", "Shot 2: ROBOT exits LABORATORY."]);
+  assert.deepEqual(parseLocationReview(JSON.parse(JSON.stringify(merged))), merged);
+  assert.throws(() => approvedLocationOutput(merged, `${script} Edited`, analysis), /changed/i);
+  assert.throws(() => approvedLocationOutput(merged, script, ""), /changed/i);
+  assert.throws(() => parseLocationReview({ ...merged, locations: [] }), /missing source/i);
+  assert.throws(() => mergeReviewedLocations(merged, first.id, first.id), /different locations/i);
+  assert.throws(() => normalizeLocationAnalysis({ locations: [{
+    name: "LAB", description: "", evidence: ["invented"], appearances: [],
+  }] }, script), /unverified/i);
+  const manual = createLocationReview(script, JSON.stringify({ locations: [] }));
+  manual.locations.push({ id: "manual", sourceIndexes: [], name: "Garden", description: "Stone walls", approved: true });
+  assert.equal(approvedLocationOutput(manual, script, manual.sourceAnalysis).locations[0].name, "Garden");
+  const node = registry["storyboard2/location-review"];
+  assert.deepEqual(JSON.parse((await node.execute({ inputs: { script, locations: analysis }, params: { review: merged } })).locations), result);
+  const characterAnalysis = JSON.stringify({ characters: [{
+    name: "ROBOT", aliases: [], visualDescription: "A yellow robot", evidence: ["ROBOT"], appearances: [],
+  }] });
+  const characterReview = createCharacterReview(script, characterAnalysis);
+  characterReview.characters[0].approved = true;
+  const scriptOutput = await registry["storyboard2/script"].execute({ params: { script, analysis: characterAnalysis, locationAnalysis: analysis } });
+  assert.equal(scriptOutput.locations, analysis);
+  assert.equal(scriptOutput.characters, characterAnalysis);
+  assert.equal(approvedCharacterOutput(characterReview, scriptOutput.script, scriptOutput.characters).characters[0].name, "ROBOT");
+  const graph = {
+    nodes: [
+      { id: "script", type: "storyboard2/script", params: { script, locationAnalysis: analysis } },
+      { id: "review", type: "storyboard2/location-review", params: { review: merged } },
+    ],
+    edges: ["script", "locations"].map((handle) => ({
+      source: "script", sourceHandle: handle, target: "review", targetHandle: handle,
+    })),
+  };
+  assert.deepEqual(validateWorkflow(graph, ["review"]).filter((issue) => issue.severity === "error"), []);
+  const outputs = {};
+  await runGraph(graph, { cache: new Map(), targetIds: ["review"], onStatus: () => {},
+    onOutput: (id, value) => { outputs[id] = value; } });
+  assert.deepEqual(JSON.parse(outputs.review.locations), result);
+});
+
+test("location image, sheet and video use approved matching references", async () => {
+  const script = "Shot 1: LAB has stone walls.";
+  const analysis = JSON.stringify({ locations: [{ name: "LAB", description: "Stone walls",
+    evidence: ["LAB has stone walls"], appearances: [] }] });
+  const review = createLocationReview(script, analysis);
+  review.locations[0].approved = true;
+  const nodes = [
+    { id: "script", data: { type: "storyboard2/script", params: { script, locationAnalysis: analysis } } },
+    { id: "review", data: { type: "storyboard2/location-review", params: { review } } },
+    { id: "hero", data: { type: "storyboard2/location-hero", params: { characterId: review.locations[0].id } } },
+    { id: "sheet", data: { type: "storyboard2/location-sheet", params: {} } },
+    { id: "video", data: { type: "storyboard2/location-video", params: {} } },
+  ];
+  const edges = [
+    { source: "script", sourceHandle: "script", target: "review", targetHandle: "script" },
+    { source: "script", sourceHandle: "locations", target: "review", targetHandle: "locations" },
+    { source: "review", sourceHandle: "locations", target: "hero", targetHandle: "locations" },
+    { source: "hero", sourceHandle: "image", target: "sheet", targetHandle: "hero" },
+    { source: "sheet", sourceHandle: "image", target: "video", targetHandle: "sheet" },
+  ];
+  const [location] = connectedLocationHeroes("hero", nodes, edges);
+  assert.match(buildLocationHeroPrompt(location, "watercolor"), /location LAB.*stone walls.*watercolor/i);
+  assert.match(buildLocationSheetPrompt(location), /same place.*different positions/i);
+  const snapshot = heroCharacterSnapshot(location);
+  const hero = { assetId: "location-image", characterSnapshot: snapshot, model: "gemini-2.5-flash-image", createdAt: 1 };
+  const sheet = { assetId: "location-sheet", heroAssetId: hero.assetId, characterSnapshot: snapshot,
+    model: "gemini-2.5-flash-image", createdAt: 2 };
+  nodes[2].data.params.approvedHero = hero;
+  nodes[3].data.params.approvedSheet = sheet;
+  assert.equal(connectedLocationSheetSource("sheet", nodes, edges).asset.assetId, hero.assetId);
+  assert.equal(connectedLocationVideoSource("video", nodes, edges).sheet.assetId, sheet.assetId);
+  const directEdges = [...edges.slice(0, 3), { source: "hero", sourceHandle: "image", target: "video", targetHandle: "sheet" }];
+  const directSource = connectedLocationVideoSource("video", nodes, directEdges);
+  assert.equal(directSource.asset.assetId, hero.assetId);
+  assert.equal(directSource.sheet, null);
+  const image = "data:image/png;base64,abcd";
+  const graph = {
+    nodes: [
+      { id: "script", type: "storyboard2/script", params: { script, locationAnalysis: analysis } },
+      { id: "review", type: "storyboard2/location-review", params: { review } },
+      { id: "hero", type: "storyboard2/location-hero", params: {
+        characterId: location.id, approvedHero: hero, resolvedHeroImage: image,
+      } },
+      { id: "sheet", type: "storyboard2/location-sheet", params: {
+        approvedSheet: sheet, sourceHeroAssetId: hero.assetId, sourceHeroSnapshot: snapshot, resolvedSheetImage: image,
+      } },
+      { id: "preview", type: "output/preview", params: {} },
+    ],
+    edges: [...edges.slice(0, 4), { source: "sheet", sourceHandle: "image", target: "preview", targetHandle: "media" }],
+  };
+  assert.deepEqual(validateWorkflow(graph, ["preview"]).filter((issue) => issue.severity === "error"), []);
+  const outputs = {};
+  await runGraph(graph, { cache: new Map(), targetIds: ["preview"], onStatus: () => {},
+    onOutput: (id, value) => { outputs[id] = value; } });
+  assert.deepEqual(outputs.preview, { media: image });
+  const directGraph = { nodes: [...graph.nodes.slice(0, 3), { id: "video", type: "storyboard2/location-video", params: {} }],
+    edges: directEdges };
+  assert.deepEqual(validateWorkflow(directGraph, ["video"]).filter((issue) => issue.severity === "error"), []);
+  await runGraph(directGraph, { cache: new Map(), targetIds: ["video"], onStatus: () => {} });
+  const option = TURNAROUND_VIDEO_MODELS.find((item) => item.label === "Veo 3.1 Fast");
+  for (const motion of ["pan", "orbit"]) {
+    const prompt = buildLocationVideoPrompt(location, motion, false);
+    assert.match(prompt, motion === "pan" ? /camera in one position/i : /orbit around the location/i);
+    const request = turnaroundVideoRequestForPrompt(option, registry, prompt, image, "", 8, "1080p");
+    assert.equal(buildVeoRequest({ params: request.params }, request.inputs).body.prompt, prompt);
+  }
+  assert.throws(() => buildLocationVideoPrompt(location, "fly", false), /camera movement/i);
+  const savedVideo = { assetId: "video", heroAssetId: hero.assetId, sheetAssetId: sheet.assetId,
+    characterSnapshot: snapshot, model: option.id, cameraMotion: "orbit" };
+  assert.equal(parseTurnaroundVideoAsset(savedVideo).cameraMotion, "orbit");
+  const { sheetAssetId, ...directVideo } = savedVideo;
+  assert.deepEqual(parseTurnaroundVideoAsset(directVideo), directVideo);
+  assert.throws(() => parseTurnaroundVideoAsset({ ...directVideo, cameraMotion: undefined }), /invalid/i);
+  assert.throws(() => parseTurnaroundVideoAsset({ ...savedVideo, cameraMotion: "fly" }), /invalid/i);
+  nodes[2].data.params.approvedHero = { ...hero, assetId: "new-image" };
+  assert.throws(() => connectedLocationVideoSource("video", nodes, edges), /inactive/i);
+  nodes[2].data.params.approvedHero = hero;
+  nodes[2].data.params.approvedHero = null;
+  assert.throws(() => connectedLocationVideoSource("video", nodes, directEdges), /approve/i);
+  nodes[2].data.params.approvedHero = hero;
+  review.locations[0].description = "Changed walls";
+  assert.throws(() => connectedLocationSheetSource("sheet", nodes, edges), /inactive/i);
+  review.locations[0].approved = false;
+  assert.throws(() => connectedLocationHeroes("hero", nodes, edges), /approve at least one/i);
+});
+
+test("location nodes choose a nearby position without overlapping existing nodes", () => {
+  const nodes = [
+    { id: "script", position: { x: 100, y: 0 }, measured: { width: 360, height: 500 } },
+    { id: "character", position: { x: 600, y: 600 }, measured: { width: 360, height: 500 } },
+  ];
+  assert.deepEqual(availableStoryboardPosition(nodes, { x: 600, y: 600 }), { x: 1100, y: 600 });
+});
+
+test("location image versions preserve older approvals and candidates across generations", () => {
+  const asset = (assetId, createdAt) => ({ assetId, characterSnapshot: "location",
+    model: "gemini-2.5-flash-image", createdAt });
+  const first = asset("first", 1);
+  const second = asset("second", 2);
+  const third = asset("third", 3);
+  const legacy = { approvedHero: first, candidateHero: second };
+  assert.deepEqual(locationImageVersions(legacy), [first, second]);
+  const history = appendLocationImageVersion(legacy, third);
+  const saved = { locationImageVersions: history, approvedHero: first, candidateHero: third };
+  assert.deepEqual(locationImageVersions(saved), [first, second, third]);
+  assert.deepEqual(locationImageVersions({ ...saved, approvedHero: second }), [first, second, third]);
+  assert.deepEqual(locationImageVersions({ ...saved, approvedHero: null }), [first, second, third]);
+  assert.deepEqual(locationImageVersions({ candidateHero: first, approvedHero: first }), [first]);
+  assert.throws(() => locationImageVersions({ locationImageVersions: "invalid" }), /invalid/i);
+  assert.throws(() => locationImageVersions({ locationImageVersions: [null] }), /invalid/i);
+  assert.throws(() => locationImageVersions({ locationImageVersions: [first], candidateHero: { ...first, createdAt: 9 } }), /conflicting/i);
+});
+
+test("shot breakdown runs from script without analysis and rejects stale or invalid results", async () => {
+  const script = "Shot 1: ROBOT enters LAB.";
+  const breakdown = { locations: [{ name: "LAB", description: "A laboratory" }], shots: [{
+    number: 1, location: "LAB", characters: ["ROBOT"], action: "ROBOT enters the lab",
+    shotType: "Wide", cameraMove: "Static", durationSeconds: null,
+  }] };
+  const params = { sourceScript: script, breakdown };
+  assert.deepEqual(savedShotBreakdown(params, script), breakdown);
+  const outputs = {};
+  const graph = {
+    nodes: [
+      { id: "script", type: "storyboard2/script", params: { script, analysis: "" } },
+      { id: "shots", type: "storyboard2/shot-breakdown", params },
+    ],
+    edges: [{ source: "script", sourceHandle: "script", target: "shots", targetHandle: "script" }],
+  };
+  await runGraph(graph, { cache: new Map(), targetIds: ["shots"], onStatus: () => {},
+    onOutput: (id, value) => { outputs[id] = value; } });
+  assert.deepEqual(JSON.parse(outputs.shots.breakdown), breakdown);
+  assert.throws(() => savedShotBreakdown(params, `${script} Edited`), /script changed/i);
+  assert.throws(() => normalizeShotBreakdown({ ...breakdown, shots: [breakdown.shots[0], breakdown.shots[0]] }), /duplicate shot number/i);
+  assert.throws(() => normalizeShotBreakdown({ ...breakdown, shots: [{ ...breakdown.shots[0], location: "Unknown" }] }), /unknown location/i);
+  assert.throws(() => normalizeShotBreakdown({ ...breakdown, shots: [{ ...breakdown.shots[0], durationSeconds: -1 }] }), /invalid duration/i);
+  assert.throws(() => verifyNumberedShots(breakdown, `${script}\nShot 2: ROBOT exits.`), /every numbered script shot/i);
+  assert.throws(() => verifyNumberedShots(breakdown, `${script}\nShot 1: ROBOT exits.`), /duplicated/i);
 });
 
 test("storyboard character review outputs only approved edits with their original appearances", async () => {
@@ -207,7 +562,7 @@ test("reference sheet requires the approved hero and becomes inactive when that 
   assert.throws(() => connectedSheetSource("sheet", nodes, edges.slice(0, 3)), /Connect an approved Hero/);
 });
 
-test("turnaround views require both current approved references and keep separate approvals", async () => {
+test("existing turnaround nodes use video controls while retaining saved view records", async () => {
   const script = "Shot 1: ROBOT returns.";
   const analysis = JSON.stringify({ characters: [{
     name: "ROBOT", aliases: [], visualDescription: "Yellow robot",
@@ -245,7 +600,9 @@ test("turnaround views require both current approved references and keep separat
   const params = { view: "three-quarter", approvedViews: { "three-quarter": view, front },
     sourceHeroAssetId: hero.assetId, sourceSheetAssetId: sheet.assetId,
     sourceCharacterSnapshot: snapshot, resolvedTurnaroundImage: image };
-  assert.deepEqual(await registry["storyboard2/turnaround"].execute({ inputs: { sheet: image }, params }), { image });
+  assert.deepEqual(registry["storyboard2/turnaround"].outputs, {});
+  assert.deepEqual(await registry["storyboard2/turnaround"].execute({ inputs: { sheet: image }, params }), {});
+  assert.equal(params.approvedViews.front.assetId, "view-2");
   const outputs = {};
   const graph = {
     nodes: [
@@ -259,9 +616,11 @@ test("turnaround views require both current approved references and keep separat
     ],
     edges: [...edges, { source: "turn", sourceHandle: "image", target: "preview", targetHandle: "media" }],
   };
-  await runGraph(graph, { cache: new Map(), targetIds: ["preview"], onStatus: () => {},
+  assert.ok(validateWorkflow(graph, ["preview"]).some((issue) => /invalid or incompatible port/i.test(issue.message)));
+  graph.edges.pop();
+  await runGraph(graph, { cache: new Map(), targetIds: ["turn"], onStatus: () => {},
     onOutput: (id, value) => { outputs[id] = value; } });
-  assert.deepEqual(outputs.preview, { media: image });
+  assert.deepEqual(outputs.turn, {});
   assert.equal(turnaroundAssetForView(params.approvedViews, "front").assetId, "view-2");
   assert.throws(() => approvedTurnaroundOutput({ ...params, view: "back" }, image), /approve this turnaround/);
   assert.throws(() => approvedTurnaroundOutput({ ...params, sourceSheetAssetId: "sheet-2" }, image), /different hero or sheet/);

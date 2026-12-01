@@ -138,7 +138,7 @@ export default function StoryboardCharacterReviewNode({
       <Handle type="target" position={Position.Top} id="script" style={{ left: "30%" }} />
       <Handle type="target" position={Position.Top} id="characters" style={{ left: "70%" }} />
       <div className="ff-head"><span className="ff-node-label">Character review</span></div>
-      <div className="ff-node-hint">Inputs: script · characters (from the same Script and characters node)</div>
+      <div className="ff-node-hint">Inputs: script · characters (from the same script node)</div>
       {!connected && <div className="ff-node-warning">Connect both inputs to the same script node.</div>}
       {connected && !analysis && <div className="ff-node-warning">Analyze the connected script first.</div>}
       {stale && <div className="ff-node-warning" role="alert">The script or analysis changed. Refresh before approving or using these characters. Existing edits remain until you refresh.</div>}
