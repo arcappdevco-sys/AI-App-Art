@@ -40,6 +40,7 @@ const storyboardScript: NodeDef = {
     { key: "fileName", label: "File", kind: "text", default: "" },
     { key: "analysis", label: "Character analysis", kind: "text", default: "" },
     { key: "locationAnalysis", label: "Location analysis", kind: "text", default: "" },
+    { key: "pipeline", label: "Pipeline", kind: "text", default: "storyboard-first" },
   ],
   execute: async ({ params }) => {
     const script = typeof params.script === "string" ? params.script : "";
@@ -56,7 +57,7 @@ const storyboardLocationReview: NodeDef = {
   type: "storyboard2/location-review",
   label: "Location review",
   category: "Assistant",
-  inputs: { script: "text", locations: "text" },
+  inputs: { script: "text", locations: "text", storyboard: "image" },
   outputs: { locations: "text" },
   params: [{ key: "review", label: "Location review", kind: "text", default: null }],
   execute: async ({ inputs, params }) => ({
@@ -103,7 +104,7 @@ const storyboardSheetBoard: NodeDef = {
   type: "storyboard2/storyboard-sheet",
   label: "Storyboard",
   category: "Assistant",
-  inputs: { script: "text", reference1: "image", reference2: "image", reference3: "image" },
+  inputs: { script: "text", storyboard: "image", reference1: "image", reference2: "image", reference3: "image" },
   outputs: { result: "text" },
   params: [
     { key: "style", label: "Style", kind: "text", default: "bw-sketch" },
@@ -132,7 +133,7 @@ const storyboardCharacterReview: NodeDef = {
   type: "storyboard2/character-review",
   label: "Character review",
   category: "Assistant",
-  inputs: { script: "text", characters: "text" },
+  inputs: { script: "text", characters: "text", storyboard: "image" },
   outputs: { characters: "text" },
   params: [{ key: "review", label: "Character review", kind: "text", default: null }],
   execute: async ({ inputs, params }) => ({
@@ -144,7 +145,7 @@ const storyboardHero: NodeDef = {
   type: "storyboard2/hero",
   label: "Hero image",
   category: "Assistant",
-  inputs: { characters: "text" },
+  inputs: { characters: "text", storyboard: "image" },
   outputs: { image: "image" },
   params: [
     { key: "characterId", label: "Character", kind: "text", default: "" },
@@ -190,7 +191,7 @@ const storyboardTurnaroundVideo: NodeDef = {
 
 const storyboardLocationHero: NodeDef = {
   ...storyboardHero, type: "storyboard2/location-hero", label: "Location image",
-  inputs: { locations: "text" },
+  inputs: { locations: "text", storyboard: "image" },
   params: storyboardHero.params.map((param) => param.key === "aspectRatio" ? { ...param, default: "16:9" } : param),
   execute: async ({ inputs, params }) => ({ image: approvedLocationHeroOutput(params, inputs.locations) }),
 };
@@ -476,7 +477,7 @@ const nanoBanana: NodeDef = {
   ],
   execute: async ({ inputs, params, log, signal }) => {
     if (!inputs.prompt) throw new Error("Connect a prompt");
-    const refs = [inputs.image1, inputs.image2, inputs.image3].filter(
+    const refs = [inputs.image1, inputs.image2, inputs.image3, inputs.image4].filter(
       (value): value is string => typeof value === "string" && Boolean(value.trim()),
     );
     const base = NANO_MODELS[params.model] ?? NANO_MODELS["Nano Banana"];
@@ -672,7 +673,7 @@ const geminiImage: NodeDef = {
   ],
   execute: async ({ inputs, params, signal }) => {
     if (!inputs.prompt) throw new Error("Connect a prompt");
-    const images = [inputs.image1, inputs.image2, inputs.image3].filter(Boolean);
+    const images = [inputs.image1, inputs.image2, inputs.image3, inputs.image4].filter(Boolean);
     const res = await fetch("/api/gemini", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

@@ -9,6 +9,10 @@ import { createLocationReview, normalizeLocationAnalysis } from "@/lib/storyboar
 import { availableStoryboardPosition, createWorkflowNodes } from "@/lib/workflow-node-factory";
 import { registry } from "@/lib/registry";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export default function StoryboardScriptNode({
   id, params, running, onAnalyze, log,
 }: {
@@ -26,6 +30,7 @@ export default function StoryboardScriptNode({
   const fileName = typeof params.fileName === "string" ? params.fileName : "";
   const analysis = typeof params.analysis === "string" ? params.analysis : "";
   const locationAnalysis = typeof params.locationAnalysis === "string" ? params.locationAnalysis : "";
+  const storyboardFirst = params.pipeline === "storyboard-first";
   let characters: ReturnType<typeof normalizeStoryboardCharacterAnalysis>["characters"] = [];
   let analysisError = "";
   let locations: ReturnType<typeof normalizeLocationAnalysis>["locations"] = [];
@@ -56,8 +61,12 @@ export default function StoryboardScriptNode({
     && getNode(edge.target)?.data.type === "storyboard2/character-review");
   const existingBreakdown = edges.find((edge) => edge.source === id && edge.sourceHandle === "script"
     && edge.targetHandle === "script" && getNode(edge.target)?.data.type === "storyboard2/shot-breakdown");
-  const existingStoryboard = edges.find((edge) => edge.source === id && edge.sourceHandle === "script"
-    && edge.targetHandle === "script" && getNode(edge.target)?.data.type === "storyboard2/storyboard-sheet");
+  const existingStoryboard = edges.find((edge) => {
+    const target = getNode(edge.target);
+    return edge.source === id && edge.sourceHandle === "script" && edge.targetHandle === "script"
+      && target?.data.type === "storyboard2/storyboard-sheet"
+      && (!storyboardFirst || (isRecord(target.data.params) && target.data.params.stage === "first"));
+  });
   const existingLocationReview = edges.find((edge) => edge.source === id && edge.sourceHandle === "locations"
     && getNode(edge.target)?.data.type === "storyboard2/location-review");
   const openStoryboard = () => {
@@ -69,11 +78,12 @@ export default function StoryboardScriptNode({
       }
       const source = getNode(id);
       if (!source) throw new Error("Script node not found.");
-      const position = availableStoryboardPosition(getNodes(), {
-        x: source.position.x + (source.measured?.width ?? source.width ?? 360) + 140, y: source.position.y,
-      });
+      const position = availableStoryboardPosition(getNodes(), storyboardFirst
+        ? { x: source.position.x, y: source.position.y + (source.measured?.height ?? source.height ?? 500) + 100 }
+        : { x: source.position.x + (source.measured?.width ?? source.width ?? 360) + 140, y: source.position.y });
       const node = createWorkflowNodes("storyboard2/storyboard-sheet", registry, position).nodes[0];
       if (!node) throw new Error("Could not create the storyboard node.");
+      if (storyboardFirst && isRecord(node.data.params)) node.data.params = { ...node.data.params, stage: "first" };
       addNodes(node);
       addEdges({ id: `${id}-${node.id}-script`, source: id, sourceHandle: "script", target: node.id, targetHandle: "script" });
       setError("");
@@ -194,7 +204,7 @@ export default function StoryboardScriptNode({
   };
   return (
     <div className="ff-node ff-storyboard-script-node">
-      <div className="ff-head"><span className="ff-node-label">Script, characters and locations</span></div>
+      <div className="ff-head"><span className="ff-node-label">{storyboardFirst ? "Script upload" : "Script, characters and locations"}</span></div>
       <label className="ff-param">
         <span>Upload script</span>
         <input className="nodrag" type="file" accept=".txt,.md,.fountain,text/plain,text/markdown"
@@ -211,21 +221,22 @@ export default function StoryboardScriptNode({
           onChange={(event) => updateScript(event.target.value, "")} rows={8} />
       </label>
       <div className="ff-node-hint">{script.length.toLocaleString()} / {STORYBOARD_SCRIPT_MAX_CHARACTERS.toLocaleString()} characters</div>
-      <div className="ff-param">
+      {!storyboardFirst && <><div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running || reading || !script.trim()}
           onClick={() => onAnalyze(id)}>
           {running ? "Working…" : "Analyze with Gemini"}
         </button>
       </div>
-      <div className="ff-node-hint">Sends the script to Atlas Cloud or Google Gemini and may incur charges.</div>
+      <div className="ff-node-hint">Sends the script to Atlas Cloud or Google Gemini and may incur charges.</div></>}
       {script.trim() && <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running || reading}
-          onClick={openStoryboard}>{existingStoryboard ? "Open storyboard" : "Add storyboard"}</button>
+          onClick={openStoryboard}>{existingStoryboard ? "Open storyboard" : storyboardFirst ? "Add first storyboard" : "Add storyboard"}</button>
       </div>}
       {script.trim() && <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running || reading}
           onClick={openBreakdown}>{existingBreakdown ? "Open shot breakdown (optional)" : "Add shot breakdown (optional)"}</button>
       </div>}
+      {!storyboardFirst && <>
       {typeof params.provider === "string" && params.provider && <div className="ff-node-hint">{params.provider}</div>}
       {analysis && !analysisError && (
         <div className="ff-node-hint" role="status">
@@ -269,6 +280,7 @@ export default function StoryboardScriptNode({
             Move location review beside script
           </button>
         </div>}
+      </>}
       </>}
       {(error || analysisError || locationError || (log && log !== "cached")) && <div className="ff-node-warning" role="alert">{error || analysisError || locationError || log}</div>}
       {!error && !analysisError && !locationError && log === "cached" && <div className="ff-node-hint" role="status">Using saved analysis.</div>}

@@ -37,9 +37,11 @@ const GUIDES: Record<WorkspaceView, WorkspaceGuide> = {
   storyboard2: {
     title: "Storyboard 2",
     steps: [
-      "Upload or paste a script in the Script node and choose Analyze with Gemini.",
-      "Character results stay in this workflow and do not change the original Storyboard cast.",
-      "Add and connect Workflow nodes; arrange the graph from top to bottom.",
+      "Use Start fresh to reset the current Storyboard 2 canvas, then upload or paste a script.",
+      "Add a first storyboard and generate a single image in black and white or colour.",
+      "Analyze characters and locations, then generate and approve multi-view character and location sheets. Location sheets can optionally include a top view.",
+      "In location review, optionally generate a detailed description for each location and check its separate assumptions before approval.",
+      "After approving a character sheet and location image, generate the automatically connected updated storyboard at the bottom. A 360° video is optional and requires a reference-to-video model for multi-view sheets.",
       "Cloud analysis and generation can incur provider charges.",
     ],
   },

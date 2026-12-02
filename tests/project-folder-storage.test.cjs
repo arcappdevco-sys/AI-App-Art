@@ -789,7 +789,8 @@ test("project package preserves Storyboard 2 character assets and approvals", as
     characterSnapshot: approvedHero.characterSnapshot, model: "video/veo:google/veo3.1", durationSeconds: 8, resolution: "4K" };
   const locationReview = { sourceScript: "INT. LAB - DAY", sourceAnalysis: JSON.stringify({ locations: [
     { name: "LAB", description: "", evidence: ["INT. LAB - DAY"], appearances: [] },
-  ] }), locations: [{ id: "lab", sourceIndexes: [0], name: "Lab", description: "Stone walls", approved: true }] };
+  ] }), locations: [{ id: "lab", sourceIndexes: [0], name: "Lab", description: "Stone walls", approved: true,
+    assumptions: "dimensions; lighting" }] };
   const workspace = {
     version: 1, activeWorkflowId: "storyboard-2", activeView: "storyboard2",
     workflows: [{ id: "storyboard-2", workspace: "storyboard2", nodes: [
@@ -797,12 +798,20 @@ test("project package preserves Storyboard 2 character assets and approvals", as
       { id: "sheet", data: { type: "storyboard2/reference-sheet", params: { approvedSheet } } },
       { id: "turn", data: { type: "storyboard2/turnaround", params: { approvedViews, view: "three-quarter" } } },
       { id: "turn-video", data: { type: "storyboard2/turnaround-video", params: { videoDuration: 8, videoResolution: "4K", video } } },
+      { id: "direct-character-sheet", data: { type: "storyboard2/hero", params: {
+        approvedHero: { ...approvedHero, layout: "character-sheet" },
+      } } },
+      { id: "direct-character-video", data: { type: "storyboard2/turnaround-video", params: {
+        video: { assetId: videoId, heroAssetId: assetId, characterSnapshot: approvedHero.characterSnapshot,
+          model: "video/veo:google/veo3.1", sourceKind: "character-sheet" },
+      } } },
       { id: "location-review", data: { type: "storyboard2/location-review", params: { review: locationReview } } },
       { id: "location-hero", data: { type: "storyboard2/location-hero", params: {
         characterId: "lab", approvedHero: { assetId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 123 },
         locationImageVersions: [
           { assetId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 123 },
-          { assetId: alternativeId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 126 },
+          { assetId: alternativeId, characterSnapshot: "location snapshot", model: "gemini-2.5-flash-image", createdAt: 126,
+            layout: "location-sheet", includesTopView: true },
         ],
       } } },
       { id: "location-sheet", data: { type: "storyboard2/location-sheet", params: {

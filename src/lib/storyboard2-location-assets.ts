@@ -19,7 +19,8 @@ export function locationImageVersions(params: Record<string, unknown>): HeroAsse
     const asset = parseHeroAsset(value);
     const existing = versions.find((item) => item.assetId === asset.assetId);
     if (existing) {
-      if (existing.characterSnapshot !== asset.characterSnapshot || existing.model !== asset.model || existing.createdAt !== asset.createdAt) {
+      if (existing.characterSnapshot !== asset.characterSnapshot || existing.model !== asset.model || existing.createdAt !== asset.createdAt
+        || existing.layout !== asset.layout || existing.includesTopView !== asset.includesTopView) {
         throw new Error("The saved location image versions contain conflicting records.");
       }
     } else {
@@ -112,6 +113,21 @@ export function buildLocationHeroPrompt(location: HeroCharacter, style: unknown)
     style.trim() ? `Visual style: ${style.trim()}.` : "",
     "Show the architecture, layout, materials, landmarks and environment clearly. Keep the setting faithful to the description.",
     "No characters, text, labels, borders, extra views, or panel dividers.",
+  ].filter(Boolean).join(" ");
+}
+
+export function buildLocationMultiViewPrompt(location: HeroCharacter, style: unknown, includeTopView: boolean): string {
+  if (!location.name.trim() || !location.visualDescription.trim()) throw new Error("The approved location needs a name and description.");
+  if (typeof style !== "string" || style.length > 2000) throw new Error("Visual style must be 2,000 characters or fewer.");
+  const views = includeTopView
+    ? "an exterior front view, an exterior side view, an interior view, and an overhead top view"
+    : "an exterior front view, an exterior side view, and an interior view";
+  return [
+    `Create one location reference sheet of ${location.name.trim()} showing ${views} in a single image.`,
+    `Location description: ${location.visualDescription.trim()}.`,
+    style.trim() ? `Visual style: ${style.trim()}.` : "",
+    "Show the same location in all views. Keep architecture, layout, materials, landmarks, colors and lighting consistent. Use the supplied storyboard as a visual reference where the location appears.",
+    "No characters, text or labels. Do not invent details that contradict the supplied references.",
   ].filter(Boolean).join(" ");
 }
 

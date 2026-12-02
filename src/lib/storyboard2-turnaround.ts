@@ -1,4 +1,4 @@
-import { heroCharacterSnapshot, type HeroCharacter } from "./storyboard2-hero";
+import { connectedCharacterHeroSource, heroCharacterSnapshot, type HeroCharacter } from "./storyboard2-hero";
 import { connectedSheetSource, parseSheetAsset, SHEET_MODELS } from "./storyboard2-sheet";
 
 export const TURNAROUND_VIEWS = [
@@ -79,6 +79,17 @@ export function connectedTurnaroundSource(id: string, nodes: readonly GraphNode[
     throw new Error("The connected reference sheet is inactive because its hero or character changed.");
   }
   return { ...source, sheetNodeId: sheetNode.id, sheet };
+}
+
+export function connectedCharacterVideoSource(id: string, nodes: readonly GraphNode[], edges: readonly GraphEdge[]) {
+  const edge = edges.find((item) => item.target === id && item.targetHandle === "sheet");
+  const source = nodes.find((node) => node.id === edge?.source);
+  if (edge?.sourceHandle === "image" && source?.data.type === "storyboard2/hero") {
+    const hero = connectedCharacterHeroSource(source.id, nodes, edges);
+    if (hero.asset.layout !== "character-sheet") throw new Error("Connect an approved multi-view character sheet, not a single-view hero image.");
+    return { ...hero, sheetNodeId: null, sheet: null };
+  }
+  return connectedTurnaroundSource(id, nodes, edges);
 }
 
 export function approvedTurnaroundOutput(params: Record<string, unknown>, sheetImage: unknown): string {

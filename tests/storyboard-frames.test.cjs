@@ -23,7 +23,8 @@ const { heroCharacterSnapshot } = require("../src/lib/storyboard2-hero.ts");
 const {
   appendFrameVersion, frameStyleText, frameVersions, shotFramePlan, storyboardShotNodes,
 } = require("../src/lib/storyboard2-frames.ts");
-const { storyboardSheetPlan } = require("../src/lib/storyboard2-sheet-board.ts");
+const { firstStoryboardReference, storyboardSheetPlan } = require("../src/lib/storyboard2-sheet-board.ts");
+const { adjustAutomaticStoryboardPosition, automaticUpdatedStoryboard } = require("../src/lib/storyboard2-auto-board.ts");
 const { registry } = require("../src/lib/registry.ts");
 
 const MODEL = "gemini-2.5-flash-image";
@@ -121,6 +122,116 @@ function sheetFixture() {
   return { nodes, edges };
 }
 
+function automaticBoardFixture() {
+  const { nodes, edges } = fixture();
+  const script = nodes.find((node) => node.id === "script").data.params.script;
+  for (const [index, node] of nodes.entries()) node.position = { x: 0, y: index * 600 };
+  const hero = nodes.find((node) => node.id === "hero");
+  hero.data.params = { ...hero.data.params, firstStoryboardRequired: true,
+    approvedHero: { ...hero.data.params.approvedHero, layout: "character-sheet" } };
+  const loc = nodes.find((node) => node.id === "loc");
+  loc.data.params = { ...loc.data.params, firstStoryboardRequired: true };
+  nodes.push(
+    { id: "first", position: { x: 0, y: 600 }, data: { type: "storyboard2/storyboard-sheet", params: { stage: "first" } } },
+    { id: "first-image", position: { x: 0, y: 1200 }, data: { type: "storyboard2/storyboard-image", params: {
+      stage: "first", sourceScript: script,
+      asset: { assetId: "first-asset", characterSnapshot: "storyboard-sheet", model: MODEL, createdAt: 1 },
+    } } },
+  );
+  edges.push(
+    { source: "script", sourceHandle: "script", target: "first", targetHandle: "script" },
+    { source: "first", sourceHandle: "result", target: "first-image", targetHandle: "storyboard" },
+    { source: "first-image", sourceHandle: "image", target: "hero", targetHandle: "storyboard" },
+    { source: "first-image", sourceHandle: "image", target: "loc", targetHandle: "storyboard" },
+  );
+  return { nodes, edges };
+}
+
+test("updated storyboard is prepared below already-approved assets without videos", () => {
+  const { nodes, edges } = automaticBoardFixture();
+  const plan = automaticUpdatedStoryboard(nodes, edges);
+  assert.ok(plan.isNew);
+  assert.ok(plan.board.position.y > Math.max(...nodes.map((node) => node.position.y + 500)));
+  assert.deepEqual(plan.edges.map((edge) => [edge.source, edge.targetHandle]),
+    [["first-image", "storyboard"], ["script", "script"], ["hero", "reference1"], ["loc", "reference2"]]);
+  const result = storyboardSheetPlan(plan.board.id, [...nodes, plan.board], [...edges, ...plan.edges]);
+  assert.deepEqual(result.references.map((reference) => reference.assetId), ["first-asset", "robot-image", "lab-image"]);
+  const image = nodes.find((node) => node.id === "first-image");
+  image.data.params = { ...image.data.params, autoUpdatedStoryboardHandled: true };
+  assert.equal(automaticUpdatedStoryboard(nodes, edges), null);
+});
+
+test("automatic storyboard waits for both valid approvals in either order", () => {
+  for (const last of ["hero", "loc"]) {
+    const { nodes, edges } = automaticBoardFixture();
+    const target = nodes.find((node) => node.id === last);
+    const approved = target.data.params.approvedHero;
+    target.data.params = { ...target.data.params, approvedHero: null };
+    assert.equal(automaticUpdatedStoryboard(nodes, edges), null);
+    target.data.params = { ...target.data.params, approvedHero: approved };
+    assert.ok(automaticUpdatedStoryboard(nodes, edges));
+    target.data.params = { ...target.data.params, approvedHero: { ...approved, characterSnapshot: "stale" } };
+    assert.equal(automaticUpdatedStoryboard(nodes, edges), null);
+  }
+});
+
+test("automatic positioning follows loaded reference heights but respects manual movement", () => {
+  const { nodes, edges } = automaticBoardFixture();
+  const plan = automaticUpdatedStoryboard(nodes, edges);
+  const currentNodes = [...nodes, plan.board];
+  const currentEdges = [...edges, ...plan.edges];
+  assert.equal(adjustAutomaticStoryboardPosition(currentNodes, currentEdges), null);
+  const location = nodes.find((node) => node.id === "loc");
+  location.measured = { height: plan.board.position.y - location.position.y + 500 };
+  const adjustment = adjustAutomaticStoryboardPosition(currentNodes, currentEdges);
+  assert.ok(adjustment.position.y >= location.position.y + location.measured.height + 100);
+  plan.board.position = { x: 25, y: plan.board.position.y };
+  assert.equal(adjustAutomaticStoryboardPosition(currentNodes, currentEdges), null);
+});
+
+test("automatic storyboard reuses an existing board and preserves manual references", () => {
+  const { nodes, edges } = automaticBoardFixture();
+  const board = { id: "existing", position: { x: 10, y: 100 }, data: { type: "storyboard2/storyboard-sheet",
+    params: { stage: "updated", style: "colour", model: MODEL } } };
+  nodes.push(board);
+  edges.push(
+    { source: "first-image", sourceHandle: "image", target: "existing", targetHandle: "storyboard" },
+    { source: "script", sourceHandle: "script", target: "existing", targetHandle: "script" },
+    { source: "loc", sourceHandle: "image", target: "existing", targetHandle: "reference1" },
+  );
+  const plan = automaticUpdatedStoryboard(nodes, edges);
+  assert.equal(plan.isNew, false);
+  assert.equal(plan.board.id, "existing");
+  assert.equal(plan.board.data.params.style, "colour");
+  assert.ok(plan.board.position.y > nodes.find((node) => node.id === "loc").position.y + 500);
+  assert.deepEqual(plan.edges.map((edge) => [edge.source, edge.targetHandle]), [["hero", "reference2"]]);
+  edges.push({ source: "hero", sourceHandle: "image", target: "existing", targetHandle: "reference2" });
+  const extra = nodes.find((node) => node.id === "loc");
+  nodes.push({ ...extra, id: "loc-extra", data: { ...extra.data, params: { ...extra.data.params,
+    approvedHero: { ...extra.data.params.approvedHero, assetId: "extra" } } } });
+  edges.push({ source: "loc-review", sourceHandle: "locations", target: "loc-extra", targetHandle: "locations" },
+    { source: "first-image", sourceHandle: "image", target: "loc-extra", targetHandle: "storyboard" });
+  assert.deepEqual(automaticUpdatedStoryboard(nodes, edges).edges, []);
+  edges.push({ source: "existing", sourceHandle: "result", target: "old-result", targetHandle: "storyboard" });
+  assert.equal(automaticUpdatedStoryboard(nodes, edges).board.position.y, 100);
+});
+
+test("automatic storyboard limits references and excludes other first images and scripts", () => {
+  const { nodes, edges } = automaticBoardFixture();
+  const location = nodes.find((node) => node.id === "loc");
+  for (const id of ["loc-2", "loc-3", "other-first"]) {
+    nodes.push({ ...location, id, data: { ...location.data, params: { ...location.data.params,
+      approvedHero: { ...location.data.params.approvedHero, assetId: id } } } });
+    edges.push({ source: "loc-review", sourceHandle: "locations", target: id, targetHandle: "locations" },
+      { source: id === "other-first" ? "another-image" : "first-image", sourceHandle: "image", target: id, targetHandle: "storyboard" });
+  }
+  const plan = automaticUpdatedStoryboard(nodes, edges);
+  assert.deepEqual(plan.edges.filter((edge) => edge.targetHandle.startsWith("reference")).map((edge) => edge.source),
+    ["hero", "loc", "loc-2"]);
+  edges.find((edge) => edge.target === "loc-review" && edge.targetHandle === "script").source = "different-script";
+  assert.equal(automaticUpdatedStoryboard(nodes, edges), null);
+});
+
 test("single-image storyboard uses the script and approved references in order", () => {
   const { nodes, edges } = sheetFixture();
   const plan = storyboardSheetPlan("board", nodes, edges);
@@ -134,6 +245,18 @@ test("single-image storyboard uses the script and approved references in order",
   assert.equal(registry["storyboard2/storyboard-sheet"].outputs.result, "text");
   assert.equal(registry["storyboard2/storyboard-image"].inputs.storyboard, "text");
   assert.equal(registry["storyboard2/storyboard-image"].outputs.image, "image");
+});
+
+test("storyboard accepts a direct approved multi-view character sheet, but not a legacy hero", () => {
+  const { nodes, edges } = sheetFixture();
+  const edge = edges.find((item) => item.target === "board" && item.targetHandle === "reference1");
+  edge.source = "hero";
+  assert.throws(() => storyboardSheetPlan("board", nodes, edges), /not a single-view hero/i);
+  const params = nodes.find((node) => node.id === "hero").data.params;
+  params.approvedHero = { ...params.approvedHero, layout: "character-sheet" };
+  assert.equal(storyboardSheetPlan("board", nodes, edges).references[0].assetId, "robot-image");
+  params.approvedHero = { ...params.approvedHero, characterSnapshot: "old" };
+  assert.throws(() => storyboardSheetPlan("board", nodes, edges), /inactive/i);
 });
 
 test("single-image storyboard rejects missing, stale and cross-script references", () => {
@@ -165,4 +288,110 @@ test("single-image storyboard accepts an approved location sheet and detects ref
   const next = storyboardSheetPlan("board", nodes, edges);
   assert.equal(next.references[1].assetId, "garden-sheet");
   assert.notEqual(next.signature, original.signature);
+});
+
+test("storyboard-first generation needs only a script and preserves the first image as context", () => {
+  const { nodes, edges } = sheetFixture();
+  const script = nodes.find((node) => node.id === "script").data.params.script;
+  nodes.push(
+    { id: "first", data: { type: "storyboard2/storyboard-sheet", params: { style: "bw-sketch", model: MODEL, stage: "first" } } },
+    { id: "first-image", data: { type: "storyboard2/storyboard-image", params: {
+      stage: "first", sourceScript: script,
+      asset: { assetId: "first-image-asset", characterSnapshot: "storyboard-sheet", model: MODEL, createdAt: 1 },
+    } } },
+  );
+  edges.push(
+    { source: "script", sourceHandle: "script", target: "first", targetHandle: "script" },
+    { source: "first", sourceHandle: "result", target: "first-image", targetHandle: "storyboard" },
+    { source: "first-image", sourceHandle: "image", target: "board", targetHandle: "storyboard" },
+  );
+  const initial = storyboardSheetPlan("first", nodes, edges);
+  assert.equal(initial.stage, "first");
+  assert.deepEqual(initial.references, []);
+  const board = nodes.find((node) => node.id === "board");
+  board.data.params.stage = "updated";
+  const plan = storyboardSheetPlan("board", nodes, edges);
+  assert.deepEqual(plan.references.map(({ kind, assetId }) => [kind, assetId]),
+    [["storyboard", "first-image-asset"], ["character", "robot-sheet"], ["location", "lab-image"]]);
+  assert.match(plan.prompt, /first storyboard, use its story sequence/i);
+  assert.equal(firstStoryboardReference("board", nodes, edges).scriptId, "script");
+  nodes.find((node) => node.id === "script").data.params.script = "A changed script";
+  assert.throws(() => storyboardSheetPlan("board", nodes, edges), /script changed/i);
+});
+
+test("four-image updated storyboards require a supported model and pass all references", async () => {
+  const { nodes, edges } = sheetFixture();
+  const script = nodes.find((node) => node.id === "script").data.params.script;
+  const location = nodes.find((node) => node.id === "loc");
+  nodes.push(
+    { id: "first", data: { type: "storyboard2/storyboard-sheet", params: { style: "bw-sketch", model: MODEL, stage: "first" } } },
+    { id: "first-image", data: { type: "storyboard2/storyboard-image", params: {
+      stage: "first", sourceScript: script,
+      asset: { assetId: "first-asset", characterSnapshot: "storyboard-sheet", model: MODEL, createdAt: 1 },
+    } } },
+    { id: "loc2", data: { type: "storyboard2/location-hero", params: {
+      ...location.data.params, approvedHero: { ...location.data.params.approvedHero, assetId: "second-location" },
+    } } },
+  );
+  edges.push(
+    { source: "script", sourceHandle: "script", target: "first", targetHandle: "script" },
+    { source: "first", sourceHandle: "result", target: "first-image", targetHandle: "storyboard" },
+    { source: "first-image", sourceHandle: "image", target: "board", targetHandle: "storyboard" },
+    { source: "loc-review", sourceHandle: "locations", target: "loc2", targetHandle: "locations" },
+    { source: "loc2", sourceHandle: "image", target: "board", targetHandle: "reference3" },
+  );
+  const board = nodes.find((node) => node.id === "board");
+  board.data.params.stage = "updated";
+  assert.throws(() => storyboardSheetPlan("board", nodes, edges), /Four reference images require Nano Banana 2/);
+  board.data.params.model = "gemini-3.1-flash-image";
+  const plan = storyboardSheetPlan("board", nodes, edges);
+  assert.deepEqual(plan.references.map((reference) => reference.assetId),
+    ["first-asset", "robot-sheet", "lab-image", "second-location"]);
+  const originalFetch = global.fetch;
+  let payload;
+  global.fetch = async (_url, options) => {
+    payload = JSON.parse(options.body);
+    return new Response(JSON.stringify({ image: "result" }), { status: 200 });
+  };
+  try {
+    await registry[plan.model.nodeType].execute({
+      inputs: { prompt: plan.prompt, image1: "first", image2: "character", image3: "location-one", image4: "location-two" },
+      params: { model: plan.model.model, aspect_ratio: "16:9" }, log() {},
+    });
+    assert.deepEqual(payload.images, ["first", "character", "location-one", "location-two"]);
+    assert.equal(payload.model, "gemini-3.1-flash-image");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("Gemini route accepts four reference images only for Nano Banana 2", async () => {
+  const { POST } = require("../src/app/api/gemini/route.ts");
+  const previousKey = process.env.GEMINI_API_KEY;
+  const originalFetch = global.fetch;
+  let sent;
+  process.env.GEMINI_API_KEY = "test-key";
+  global.fetch = async (_url, options) => {
+    sent = JSON.parse(options.body);
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [
+      { inlineData: { mimeType: "image/png", data: "YQ==" } },
+    ] } }] }), { status: 200 });
+  };
+  const request = (model) => new Request("http://localhost/api/gemini", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, prompt: "Draw a storyboard", images: Array(4).fill("data:image/png;base64,YQ==") }),
+  });
+  try {
+    const accepted = await POST(request("gemini-3.1-flash-image"));
+    assert.equal(accepted.status, 200);
+    assert.equal(sent.contents[0].parts.length, 5);
+    sent = undefined;
+    const rejected = await POST(request("gemini-2.5-flash-image"));
+    assert.equal(rejected.status, 400);
+    assert.equal(sent, undefined);
+  } finally {
+    global.fetch = originalFetch;
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
 });

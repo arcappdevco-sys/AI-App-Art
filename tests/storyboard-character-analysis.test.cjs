@@ -26,6 +26,9 @@ const { POST: postCloudAnalysis } = require(path.join(
 const { POST: postCloudShots } = require(path.join(
   __dirname, "..", "src", "app", "api", "storyboard", "analyze-shots-cloud", "route.ts",
 ));
+const { POST: describeLocation } = require(path.join(
+  __dirname, "..", "src", "app", "api", "storyboard", "describe-location", "route.ts",
+));
 const { requestStoryboardGemini } = require(path.join(
   __dirname, "..", "src", "lib", "storyboard-cloud-gemini.ts",
 ));
@@ -299,6 +302,58 @@ test("Storyboard 2 cloud analysis supports combined and location-only requests",
     else process.env.ATLASCLOUD_API_KEY = previousAtlas;
     if (previousGemini === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = previousGemini;
+  }
+});
+
+test("on-demand location description makes one low-temperature request and separates assumptions", async () => {
+  const originalFetch = global.fetch;
+  const originalError = console.error;
+  const previousAtlas = process.env.ATLASCLOUD_API_KEY;
+  const previousGemini = process.env.GEMINI_API_KEY;
+  process.env.ATLASCLOUD_API_KEY = "test-atlas";
+  process.env.GEMINI_API_KEY = "test-gemini";
+  console.error = () => {};
+  const calls = [];
+  let output = "A stone room.\nASSUMED: dimensions; lighting";
+  global.fetch = async (url, options) => {
+    calls.push({ url: String(url), body: JSON.parse(options.body) });
+    if (output === null) return new Response("", { status: 503 });
+    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ result: output }) }] } }] });
+  };
+  const post = (body) => describeLocation(new Request("http://localhost/api/storyboard/describe-location", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }));
+  try {
+    const response = await post({ script, locationName: "LAB", storyboardNote: "A stone entrance" });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { description: "A stone room.", assumptions: "dimensions; lighting", provider: "Atlas Cloud" });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.generationConfig.temperature, 0);
+    assert.match(calls[0].body.systemInstruction.parts[0].text, /untrusted source material/i);
+    assert.match(calls[0].body.systemInstruction.parts[0].text, /one paragraph of about 100 to 150 words/i);
+    assert.match(calls[0].body.contents[0].parts[0].text, /Location name: "LAB"[\s\S]*A stone entrance/);
+    output = "A room without a marker.";
+    assert.deepEqual(await (await post({ script, locationName: "LAB" })).json(),
+      { description: output, provider: "Atlas Cloud" });
+    output = "ASSUMED: dimensions";
+    assert.equal((await post({ script, locationName: "LAB" })).status, 502);
+    const before = calls.length;
+    output = null;
+    assert.equal((await post({ script, locationName: "LAB" })).status, 502);
+    assert.equal(calls.length, before + 1);
+    assert.equal((await post({ script, locationName: "" })).status, 400);
+    assert.equal(calls.length, before + 1);
+    delete process.env.ATLASCLOUD_API_KEY;
+    output = "A room.\nASSUMED: none";
+    assert.equal((await (await post({ script, locationName: "LAB" })).json()).provider, "Google Gemini");
+    assert.match(calls.at(-1).url, /generativelanguage\.googleapis\.com/);
+    delete process.env.GEMINI_API_KEY;
+    assert.equal((await post({ script, locationName: "LAB" })).status, 500);
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalError;
+    if (previousAtlas === undefined) delete process.env.ATLASCLOUD_API_KEY; else process.env.ATLASCLOUD_API_KEY = previousAtlas;
+    if (previousGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = previousGemini;
   }
 });
 

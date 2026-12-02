@@ -36,6 +36,7 @@ export function storyboardFrameModelSupportsCharacterReferences(model: Storyboar
 export function buildStoryboardCharacterSheetPrompt(
   character: { name: string; visualDescription: string },
   styleBible?: StoryboardStyleBible,
+  includeThreeQuarter = false,
 ) {
   const description = character.visualDescription.trim();
   if (!character.name.trim() || !description) {
@@ -48,7 +49,9 @@ export function buildStoryboardCharacterSheetPrompt(
     styleBible?.visualStyle.trim()
       ? `Use this project's rendering style while keeping the reference lighting neutral: ${styleBible.visualStyle.trim()}`
       : "",
-    "Show the exact same character in three evenly spaced full-body views in a single image: front view, side view, and back view. Keep the character's proportions, colors, materials, clothing, markings, and mechanical details identical in all three views.",
+    includeThreeQuarter
+      ? "Show the exact same character in four evenly spaced full-body views in a single image: front view, side view, three-quarter view, and back view. Keep the character's proportions, colors, materials, clothing, markings, and mechanical details identical in all four views."
+      : "Show the exact same character in three evenly spaced full-body views in a single image: front view, side view, and back view. Keep the character's proportions, colors, materials, clothing, markings, and mechanical details identical in all three views.",
     "Use a simple neutral light-gray studio background, soft even lighting, clear silhouette, consistent scale, and no perspective distortion.",
     "Do not add unmentioned design details, props, a setting, other characters, text, labels, captions, borders, or panel dividers.",
   ].filter(Boolean).join(" ");

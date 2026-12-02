@@ -61,6 +61,7 @@ export type LocationReviewEntry = {
   name: string;
   description: string;
   approved: boolean;
+  assumptions?: string;
 };
 export type LocationReview = { sourceScript: string; sourceAnalysis: string; locations: LocationReviewEntry[] };
 
@@ -91,7 +92,8 @@ export function parseLocationReview(value: unknown): LocationReview {
   const locations = value.locations.map((entry): LocationReviewEntry => {
     if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id || ids.has(entry.id)
       || !Array.isArray(entry.sourceIndexes) || typeof entry.name !== "string" || entry.name.length > 200
-      || typeof entry.description !== "string" || entry.description.length > 3000 || typeof entry.approved !== "boolean") {
+      || typeof entry.description !== "string" || entry.description.length > 3000 || typeof entry.approved !== "boolean"
+      || (entry.assumptions !== undefined && (typeof entry.assumptions !== "string" || !entry.assumptions.trim() || entry.assumptions.length > 3000))) {
       throw new Error("Location review data is invalid.");
     }
     ids.add(entry.id);
@@ -102,10 +104,46 @@ export function parseLocationReview(value: unknown): LocationReview {
       indexes.add(index);
       return index;
     });
-    return { id: entry.id, sourceIndexes, name: entry.name, description: entry.description, approved: entry.approved };
+    return { id: entry.id, sourceIndexes, name: entry.name, description: entry.description, approved: entry.approved,
+      ...(typeof entry.assumptions === "string" ? { assumptions: entry.assumptions } : {}) };
   });
   if (indexes.size !== source.length) throw new Error("Location review is missing source locations.");
   return { sourceScript: value.sourceScript, sourceAnalysis: value.sourceAnalysis, locations };
+}
+
+type GraphNode = { id: string; data: Record<string, unknown> };
+type GraphEdge = { source: string; target: string; sourceHandle?: string | null; targetHandle?: string | null };
+
+export function locationDescriptionTarget(id: string, locationId: string, nodes: readonly GraphNode[], edges: readonly GraphEdge[]) {
+  const node = nodes.find((item) => item.id === id);
+  const scriptEdge = edges.find((item) => item.target === id && item.targetHandle === "script");
+  const locationsEdge = edges.find((item) => item.target === id && item.targetHandle === "locations");
+  const source = nodes.find((item) => item.id === scriptEdge?.source);
+  if (node?.data.type !== "storyboard2/location-review" || !isRecord(node.data.params)
+    || scriptEdge?.sourceHandle !== "script" || locationsEdge?.sourceHandle !== "locations"
+    || locationsEdge.source !== scriptEdge.source || source?.data.type !== "storyboard2/script"
+    || !isRecord(source.data.params) || typeof source.data.params.script !== "string"
+    || typeof source.data.params.locationAnalysis !== "string") {
+    throw new Error("Connect the location review to both outputs of the same analyzed script.");
+  }
+  const review = parseLocationReview(node.data.params.review);
+  if (review.sourceScript !== source.data.params.script || review.sourceAnalysis !== source.data.params.locationAnalysis) {
+    throw new Error("The script or location analysis changed. Refresh the review first.");
+  }
+  const location = review.locations.find((entry) => entry.id === locationId);
+  if (!location || !location.name.trim()) throw new Error("Enter a location name before generating its description.");
+  return { review, location, script: review.sourceScript, sourceId: source.id };
+}
+
+export function applyLocationDescription(review: LocationReview, locationId: string, description: string, assumptions?: string): LocationReview {
+  if (!review.locations.some((location) => location.id === locationId)) throw new Error("The location is no longer available.");
+  return parseLocationReview({ ...review, locations: review.locations.map((location) => {
+    if (location.id !== locationId) return location;
+    const updated = { ...location, description, approved: false };
+    if (assumptions === undefined) delete updated.assumptions;
+    else updated.assumptions = assumptions;
+    return updated;
+  }) });
 }
 
 export function mergeReviewedLocations(review: LocationReview, sourceId: string, targetId: string): LocationReview {

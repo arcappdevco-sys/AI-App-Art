@@ -33,7 +33,7 @@ export function parseSheetAsset(value: unknown): SheetAsset {
 }
 
 export function buildReferenceSheetPrompt(character: HeroCharacter): string {
-  return `${buildStoryboardCharacterSheetPrompt(character)} Use the supplied hero image as the authoritative visual identity and rendering style. Preserve its distinctive features in every view.`;
+  return `${buildStoryboardCharacterSheetPrompt(character, undefined, true)} Use the supplied hero image as the authoritative visual identity and rendering style. Preserve its distinctive features in every view.`;
 }
 
 type GraphNode = { id: string; data: Record<string, unknown> };

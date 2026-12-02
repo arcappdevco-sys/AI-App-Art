@@ -134,7 +134,7 @@ export default function StoryboardReferenceSheetNode({
     <div className="ff-node ff-storyboard-sheet-node">
       <Handle type="target" position={Position.Top} id="hero" />
       <div className="ff-head"><span className="ff-node-label">{locationMode ? "Location reference sheet" : "Character reference sheet"}</span></div>
-      <div className="ff-node-hint">{locationMode ? "Creates a multi-view sheet using the approved location image." : "Creates one front, side and back sheet using the approved hero as a reference."}</div>
+      <div className="ff-node-hint">{locationMode ? "Creates a multi-view sheet using the approved location image." : "Creates one front, side, three-quarter and back sheet using the approved hero as a reference."}</div>
       {sourceError && <div className="ff-node-warning" role="alert">{sourceError}</div>}
       {source && <div className="ff-node-hint">{locationMode ? "Location" : "Character"}: {source.character.name}</div>}
       <label className="ff-param">

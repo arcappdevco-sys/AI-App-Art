@@ -2,12 +2,12 @@
 
 import { useEffect, useState } from "react";
 import { Handle, Position, useEdges, useNodesData, useReactFlow } from "@xyflow/react";
-import { connectedTurnaroundSource } from "@/lib/storyboard2-turnaround";
+import { connectedCharacterVideoSource } from "@/lib/storyboard2-turnaround";
 import { connectedLocationVideoSource } from "@/lib/storyboard2-location-assets";
 import { heroCharacterSnapshot } from "@/lib/storyboard2-hero";
 import { registry } from "@/lib/registry";
 import {
-  parseTurnaroundVideoAsset, TURNAROUND_VIDEO_MODELS, turnaroundVideoDurations, turnaroundVideoSettings, type TurnaroundVideoAsset,
+  isMultiViewVideoSource, parseTurnaroundVideoAsset, TURNAROUND_VIDEO_MODELS, turnaroundVideoDurations, turnaroundVideoSettings, type TurnaroundVideoAsset,
 } from "@/lib/storyboard2-turnaround-video";
 
 function VideoPreview({ assetId, loadFile, projectKey }: {
@@ -52,7 +52,7 @@ export default function StoryboardTurnaroundVideoNode({ id, params, running, log
   const legacyEdges = edges.filter((edge) => edge.source === id && edge.sourceHandle === "image");
   const sheetEdge = edges.find((edge) => edge.target === id && edge.targetHandle === "sheet");
   const heroEdge = edges.find((edge) => edge.target === sheetEdge?.source && edge.targetHandle === "hero");
-  const heroId = heroEdge?.source ?? (locationMode ? sheetEdge?.source : undefined);
+  const heroId = heroEdge?.source ?? sheetEdge?.source;
   const reviewEdge = edges.find((edge) => edge.target === heroId && edge.targetHandle === (locationMode ? "locations" : "characters"));
   const scriptEdge = edges.find((edge) => edge.target === reviewEdge?.source && edge.targetHandle === "script");
   const upstream = useNodesData([sheetEdge?.source ?? "", heroId ?? "", reviewEdge?.source ?? "", scriptEdge?.source ?? ""]);
@@ -70,11 +70,11 @@ export default function StoryboardTurnaroundVideoNode({ id, params, running, log
       }
     }
   }, [edges, getNode, id, updateNodeData]);
-  let source: ReturnType<typeof connectedLocationVideoSource> | ReturnType<typeof connectedTurnaroundSource> | null = null;
+  let source: ReturnType<typeof connectedLocationVideoSource> | ReturnType<typeof connectedCharacterVideoSource> | null = null;
   let asset: TurnaroundVideoAsset | null = null;
   let error = "";
   try {
-    source = (locationMode ? connectedLocationVideoSource : connectedTurnaroundSource)(id, upstream, edges);
+    source = (locationMode ? connectedLocationVideoSource : connectedCharacterVideoSource)(id, upstream, edges);
     if (params.video) asset = parseTurnaroundVideoAsset(params.video);
   } catch (caught) {
     error = caught instanceof Error ? caught.message : "Could not read the turnaround.";
@@ -82,6 +82,8 @@ export default function StoryboardTurnaroundVideoNode({ id, params, running, log
   const active = Boolean(asset && source && asset.heroAssetId === source.asset.assetId
     && (asset.sheetAssetId ?? null) === (source.sheet?.assetId ?? null) && asset.characterSnapshot === heroCharacterSnapshot(source.character));
   const model = TURNAROUND_VIDEO_MODELS.find((item) => item.id === params.videoModel);
+  const multiViewSource = source ? isMultiViewVideoSource(source.asset) : false;
+  const incompatibleModel = Boolean(multiViewSource && model && model.mode !== "references");
   const validMotion = !locationMode || params.cameraMotion === "pan" || params.cameraMotion === "orbit";
   let choices: number[] = [];
   let defaultSettings: ReturnType<typeof turnaroundVideoSettings> | null = null;
@@ -132,16 +134,19 @@ export default function StoryboardTurnaroundVideoNode({ id, params, running, log
             videoModel: event.target.value, videoDuration: null, videoResolution: null,
           })}>
           <option value="">Select a video model</option>
-          {TURNAROUND_VIDEO_MODELS.map((item) => <option key={item.id} value={item.id} disabled={Boolean(item.unavailable)}>
-            {item.label}{item.unavailable ? ` — ${item.unavailable}` : ""}
+          {TURNAROUND_VIDEO_MODELS.map((item) => <option key={item.id} value={item.id} disabled={Boolean(item.unavailable) || Boolean(multiViewSource && item.mode !== "references")}>
+            {item.label}{item.unavailable ? ` — ${item.unavailable}` : multiViewSource && item.mode !== "references" ? " — requires a single starting image" : ""}
           </option>)}
         </select>
       </label>
-      {model && <div className="ff-node-hint">{model.mode === "references"
+      {model && !incompatibleModel && <div className="ff-node-hint">{multiViewSource
+        ? "Uses the multi-view sheet as a visual reference, not as a starting frame."
+        : model.mode === "references"
         ? locationMode && !source?.sheet
           ? "Uses the approved location image as an image reference."
           : `Uses the approved ${locationMode ? "location image" : "hero"} and sheet as image references.`
         : `Uses the approved ${locationMode ? "location image" : "hero"} as the starting image; this model cannot use the sheet as a reference.`}</div>}
+      {incompatibleModel && <div className="ff-node-warning" role="alert">Choose a reference-to-video model. A multi-view sheet cannot be used as a single starting frame.</div>}
       {model && <label className="ff-param">
         <span>Length</span>
         <select className="nodrag" aria-label="Turnaround video length" value={defaultSettings ? String(defaultSettings.duration) : ""}
@@ -172,7 +177,7 @@ export default function StoryboardTurnaroundVideoNode({ id, params, running, log
       {(settingsError || invalidSettings) && <div className="ff-node-warning" role="alert">{settingsError || invalidSettings}</div>}
       {!validMotion && <div className="ff-node-warning" role="alert">Choose a location camera movement.</div>}
       <div className="ff-param">
-        <button type="button" className="ff-node-run nodrag" disabled={running || !source || !model || !settings || !validMotion}
+        <button type="button" className="ff-node-run nodrag" disabled={running || !source || !model || !settings || !validMotion || incompatibleModel}
           onClick={() => { void generate(id); }}>{running ? "Working…" : locationMode ? "Generate location video" : "Generate turnaround video"}</button>
       </div>
       <div className="ff-node-hint">The {locationMode ? "location" : "character"} description and selected images are sent to the provider. Charges may apply. A complete rotation is not guaranteed.</div>

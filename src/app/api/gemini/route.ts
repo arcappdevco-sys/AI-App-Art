@@ -110,8 +110,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "A valid Gemini model is required" }, { status: 400 });
   if (typeof prompt !== "string" || !prompt.trim())
     return NextResponse.json({ error: "Prompt is required" }, { status: 400 });
-  if (!Array.isArray(images) || images.length > 3 || images.some((image) => typeof image !== "string"))
-    return NextResponse.json({ error: "Images must be an array of up to three image URLs" }, { status: 400 });
+  const maxImages = model === "gemini-3.1-flash-image" ? 4 : 3;
+  if (!Array.isArray(images) || images.length > maxImages || images.some((image) => typeof image !== "string"))
+    return NextResponse.json({ error: `Images must be an array of up to ${maxImages} image URLs for this model` }, { status: 400 });
   if (aspectRatio !== undefined && aspectRatio !== "auto"
     && !["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"].includes(String(aspectRatio)))
     return NextResponse.json({ error: "Aspect ratio is not supported" }, { status: 400 });

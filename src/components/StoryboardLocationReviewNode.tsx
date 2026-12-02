@@ -13,8 +13,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export default function StoryboardLocationReviewNode({ id, params, outputs, running, log }: {
+export default function StoryboardLocationReviewNode({ id, params, outputs, running, log, generateDescription }: {
   id: string; params: Record<string, unknown>; outputs: unknown; running: boolean; log: string;
+  generateDescription?: (nodeId: string, locationId: string) => Promise<void>;
 }) {
   const { getNode, getNodes, addNodes, addEdges, updateNodeData, fitView } = useReactFlow();
   const edges = useEdges();
@@ -85,17 +86,22 @@ export default function StoryboardLocationReviewNode({ id, params, outputs, runn
       });
       const node = createWorkflowNodes("storyboard2/location-hero", registry, position).nodes[0];
       if (!node || !isRecord(node.data.params)) throw new Error("Could not create the location image node.");
-      node.data.params = { ...node.data.params, characterId: locationId };
+      const storyboardEdge = edges.find((edge) => edge.target === id && edge.targetHandle === "storyboard" && edge.sourceHandle === "image");
+      if (current.data.params.firstStoryboardRequired === true && !storyboardEdge) throw new Error("Reconnect the first storyboard image before creating a location image.");
+      node.data.params = { ...node.data.params, characterId: locationId, ...(storyboardEdge ? { firstStoryboardRequired: true } : {}) };
       addNodes(node);
-      addEdges({ id: `${id}-${node.id}-locations`, source: id, sourceHandle: "locations", target: node.id, targetHandle: "locations" });
+      addEdges([{ id: `${id}-${node.id}-locations`, source: id, sourceHandle: "locations", target: node.id, targetHandle: "locations" },
+        ...(storyboardEdge ? [{ id: `${storyboardEdge.source}-${node.id}-storyboard`, source: storyboardEdge.source,
+          sourceHandle: "image", target: node.id, targetHandle: "storyboard" }] : [])]);
       setError("");
       window.requestAnimationFrame(() => { void fitView({ nodes: [{ id: node.id }], padding: 0.2, duration: 300 }); });
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not create the location image node."); }
   };
   const original = review ? normalizeLocationAnalysis(JSON.parse(review.sourceAnalysis), review.sourceScript).locations : [];
   return <div className="ff-node ff-storyboard-review-node">
-    <Handle type="target" position={Position.Top} id="script" style={{ left: "30%" }} />
-    <Handle type="target" position={Position.Top} id="locations" style={{ left: "70%" }} />
+    <Handle type="target" position={Position.Top} id="script" style={{ left: "20%" }} />
+    <Handle type="target" position={Position.Top} id="locations" style={{ left: "50%" }} />
+    <Handle type="target" position={Position.Top} id="storyboard" style={{ left: "80%" }} />
     <div className="ff-head"><span className="ff-node-label">Location review</span></div>
     <div className="ff-node-hint">Inputs: script · locations (from the same script node)</div>
     {!connected && <div className="ff-node-warning">Connect both inputs to the same script node.</div>}
@@ -121,6 +127,11 @@ export default function StoryboardLocationReviewNode({ id, params, outputs, runn
               maxLength={3000} rows={3} disabled={running || stale}
               onChange={(event) => edit(location.id, { description: event.target.value })} />
           </label>
+          <div className="ff-param"><button type="button" className="ff-node-run nodrag"
+            disabled={running || stale || !location.name.trim() || !generateDescription}
+            onClick={() => { void generateDescription?.(id, location.id); }}>Generate location description</button></div>
+          <div className="ff-node-hint">Sends the script and location name to an AI provider; charges may apply.</div>
+          {location.assumptions && <div className="ff-node-hint">The model chose these details; check them against the description: {location.assumptions}</div>}
           {location.sourceIndexes.map((sourceIndex) => <div className="ff-node-hint" key={sourceIndex}>
             Source: {original[sourceIndex].name}
             {original[sourceIndex].appearances.length > 0 && ` · ${original[sourceIndex].appearances.map((appearance) =>
@@ -157,7 +168,8 @@ export default function StoryboardLocationReviewNode({ id, params, outputs, runn
           id: crypto.randomUUID(), sourceIndexes: [], name: "", description: "", approved: false,
         }] }))}>Add location manually</button></div>
     </>}
-    {(error || reviewError || (log && log !== "cached")) && <div className="ff-node-warning" role="alert">{error || reviewError || log}</div>}
+    {(error || reviewError || (log && log !== "cached")) && <div className={running && !error && !reviewError ? "ff-node-hint" : "ff-node-warning"}
+      role={running && !error && !reviewError ? "status" : "alert"}>{error || reviewError || log}</div>}
     <div className="ff-node-hint">Output: approved locations (JSON). Shot linking is not connected yet.</div>
     <Handle type="source" position={Position.Bottom} id="locations" />
   </div>;

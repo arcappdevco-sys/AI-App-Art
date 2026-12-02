@@ -22,14 +22,16 @@ const {
 } = lib("storyboard2-character-review");
 const {
   normalizeLocationAnalysis, createLocationReview, parseLocationReview, mergeReviewedLocations, approvedLocationOutput,
+  applyLocationDescription, locationDescriptionTarget,
 } = lib("storyboard2-location-review");
 const {
   connectedLocationHeroes, connectedLocationSheetSource, connectedLocationVideoSource,
-  appendLocationImageVersion, locationImageVersions, buildLocationHeroPrompt, buildLocationSheetPrompt, buildLocationVideoPrompt,
+  appendLocationImageVersion, locationImageVersions, buildLocationHeroPrompt, buildLocationMultiViewPrompt, buildLocationSheetPrompt, buildLocationVideoPrompt,
 } = lib("storyboard2-location-assets");
 const {
   approvedHeroOutput,
   buildHeroPrompt,
+  buildCharacterMultiViewPrompt, parseHeroAsset,
   connectedHeroCharacters,
   heroCharacterSnapshot,
 } = lib("storyboard2-hero");
@@ -37,10 +39,10 @@ const {
   approvedSheetOutput, buildReferenceSheetPrompt, connectedSheetSource, parseSheetAsset, SHEET_MODELS,
 } = lib("storyboard2-sheet");
 const {
-  approvedTurnaroundOutput, buildTurnaroundPrompt, connectedTurnaroundSource, turnaroundAssetForView,
+  approvedTurnaroundOutput, buildTurnaroundPrompt, connectedTurnaroundSource, connectedCharacterVideoSource, turnaroundAssetForView,
 } = lib("storyboard2-turnaround");
 const {
-  TURNAROUND_VIDEO_MODELS, turnaroundVideoRequest, turnaroundVideoRequestForPrompt, turnaroundVideoSettings, parseTurnaroundVideoAsset,
+  TURNAROUND_VIDEO_MODELS, turnaroundVideoRequest, turnaroundVideoRequestForPrompt, turnaroundVideoSettings, parseTurnaroundVideoAsset, validateMultiViewVideoModel,
 } = lib("storyboard2-turnaround-video");
 const { buildWanRequest } = lib("wan");
 const { buildMiniMaxRequest } = lib("minimax");
@@ -60,6 +62,99 @@ const {
   getStoryboardVideoParamOverrides,
   videoModelTypes,
 } = lib("workflow-node-factory");
+
+test("direct multi-view prompts and saved assets preserve view choices and legacy records", () => {
+  const character = { id: "robot", name: "Robot", aliases: [], visualDescription: "A yellow robot" };
+  const location = { id: "lab", name: "Lab", aliases: [], visualDescription: "Stone walls" };
+  const characterPrompt = buildCharacterMultiViewPrompt(character, "watercolor");
+  assert.match(characterPrompt, /front view, side view, three-quarter view, and back view/i);
+  assert.match(characterPrompt, /watercolor/i);
+  const base = buildLocationMultiViewPrompt(location, "", false);
+  assert.match(base, /exterior front view, an exterior side view, and an interior view/i);
+  assert.doesNotMatch(base, /overhead top view/i);
+  assert.match(buildLocationMultiViewPrompt(location, "", true), /interior view, and an overhead top view/i);
+  const legacy = { assetId: "old", characterSnapshot: "snapshot", model: "gemini-2.5-flash-image", createdAt: 1 };
+  const sheet = { ...legacy, assetId: "new", layout: "location-sheet", includesTopView: true };
+  assert.deepEqual(locationImageVersions({ approvedHero: legacy, locationImageVersions: [sheet] }), [sheet, legacy]);
+  assert.deepEqual(parseHeroAsset(sheet), sheet);
+  assert.throws(() => parseHeroAsset({ ...sheet, includesTopView: "yes" }), /invalid/i);
+  assert.throws(() => locationImageVersions({ locationImageVersions: [sheet], approvedHero: { ...sheet, includesTopView: false } }), /conflicting/i);
+});
+
+test("generated location descriptions preserve other approvals and keep assumptions out of image inputs", () => {
+  const script = "LAB and HALL.";
+  const analysis = JSON.stringify({ locations: [
+    { name: "LAB", description: "Stone", evidence: ["LAB"], appearances: [] },
+    { name: "HALL", description: "Brick", evidence: ["HALL"], appearances: [] },
+  ] });
+  const review = createLocationReview(script, analysis);
+  review.locations.forEach((location) => { location.approved = true; });
+  const nodes = [
+    { id: "script", data: { type: "storyboard2/script", params: { script, locationAnalysis: analysis } } },
+    { id: "review", data: { type: "storyboard2/location-review", params: { review } } },
+  ];
+  const edges = [
+    { source: "script", sourceHandle: "script", target: "review", targetHandle: "script" },
+    { source: "script", sourceHandle: "locations", target: "review", targetHandle: "locations" },
+  ];
+  const id = review.locations[0].id;
+  assert.equal(locationDescriptionTarget("review", id, nodes, edges).location.name, "LAB");
+  const updated = applyLocationDescription(review, id, "A new room.", "dimensions; lighting");
+  assert.equal(updated.locations[0].approved, false);
+  assert.equal(updated.locations[1].approved, true);
+  assert.equal(parseLocationReview(updated).locations[0].assumptions, "dimensions; lighting");
+  updated.locations[0].approved = true;
+  const output = approvedLocationOutput(updated, script, analysis).locations[0];
+  assert.equal(output.description, "A new room.");
+  assert.equal(output.assumptions, undefined);
+  assert.doesNotMatch(buildLocationMultiViewPrompt({ id, name: output.name, aliases: [], visualDescription: output.description }, "", false), /dimensions; lighting/);
+  const noMarker = applyLocationDescription(updated, id, "A simpler room.");
+  assert.equal(noMarker.locations[0].assumptions, undefined);
+  nodes[0].data.params.script = "changed";
+  assert.throws(() => locationDescriptionTarget("review", id, nodes, edges), /changed/i);
+});
+
+test("direct character sheets are reference-only inputs for turnaround videos", () => {
+  const script = "ROBOT returns.";
+  const analysis = JSON.stringify({ characters: [{ name: "ROBOT", aliases: [], visualDescription: "Yellow robot",
+    evidence: ["ROBOT"], appearances: [] }] });
+  const review = createCharacterReview(script, analysis);
+  review.characters[0].approved = true;
+  const character = approvedCharacterOutput(review, script, analysis).characters[0];
+  const hero = { assetId: "sheet", characterSnapshot: heroCharacterSnapshot(character),
+    model: "gemini-2.5-flash-image", createdAt: 1, layout: "character-sheet" };
+  const nodes = [
+    { id: "script", data: { type: "storyboard2/script", params: { script, analysis } } },
+    { id: "review", data: { type: "storyboard2/character-review", params: { review } } },
+    { id: "hero", data: { type: "storyboard2/hero", params: { characterId: character.id, approvedHero: hero } } },
+    { id: "video", data: { type: "storyboard2/turnaround-video", params: {} } },
+  ];
+  const edges = [
+    { source: "script", sourceHandle: "script", target: "review", targetHandle: "script" },
+    { source: "script", sourceHandle: "characters", target: "review", targetHandle: "characters" },
+    { source: "review", sourceHandle: "characters", target: "hero", targetHandle: "characters" },
+    { source: "hero", sourceHandle: "image", target: "video", targetHandle: "sheet" },
+  ];
+  assert.equal(connectedCharacterVideoSource("video", nodes, edges).asset.assetId, "sheet");
+  const referenceModel = TURNAROUND_VIDEO_MODELS.find((item) => item.label === "Veo 3.1");
+  const frameModel = TURNAROUND_VIDEO_MODELS.find((item) => item.label === "Veo 3.1 Fast");
+  assert.throws(() => validateMultiViewVideoModel(hero, frameModel), /reference-to-video/i);
+  assert.throws(() => validateMultiViewVideoModel({ ...hero, layout: "location-sheet" }, frameModel), /reference-to-video/i);
+  assert.doesNotThrow(() => validateMultiViewVideoModel({ ...hero, layout: undefined }, frameModel));
+  assert.doesNotThrow(() => validateMultiViewVideoModel(hero, referenceModel));
+  const request = turnaroundVideoRequest(referenceModel, registry, character, "sheet-image", "", undefined, undefined, true);
+  assert.equal(request.inputs.ingredient_1, "sheet-image");
+  assert.match(request.inputs.prompt, /multi-view character sheet as a visual reference/i);
+  assert.throws(() => turnaroundVideoRequest(frameModel, registry, character, "sheet-image", "", undefined, undefined, true), /reference-to-video/i);
+  const video = { assetId: "video", heroAssetId: "sheet", characterSnapshot: hero.characterSnapshot,
+    model: referenceModel.id, sourceKind: "character-sheet" };
+  assert.deepEqual(parseTurnaroundVideoAsset(video), video);
+  assert.throws(() => parseTurnaroundVideoAsset({ ...video, sourceKind: undefined }), /invalid/i);
+  nodes[2].data.params.approvedHero = { ...hero, layout: undefined };
+  assert.throws(() => connectedCharacterVideoSource("video", nodes, edges), /single-view hero/i);
+  nodes[2].data.params.approvedHero = { ...hero, characterSnapshot: "stale" };
+  assert.throws(() => connectedCharacterVideoSource("video", nodes, edges), /inactive/i);
+});
 
 test("turnaround video supports each available model and uses the correct reference inputs", () => {
   const character = { id: "robot", name: "Robot", aliases: [], visualDescription: "A yellow robot" };
@@ -528,7 +623,7 @@ test("reference sheet requires the approved hero and becomes inactive when that 
   ];
   const source = connectedSheetSource("sheet", nodes, edges);
   assert.equal(source.asset.assetId, hero.assetId);
-  assert.match(buildReferenceSheetPrompt(source.character), /front view, side view, and back view/i);
+  assert.match(buildReferenceSheetPrompt(source.character), /front view, side view, three-quarter view, and back view/i);
   assert.match(buildReferenceSheetPrompt(source.character), /supplied hero image/i);
   assert.ok(SHEET_MODELS.every((model) => model.nodeType !== "image/flux-3"));
   const sheet = { assetId: "sheet-1", heroAssetId: "hero-1", characterSnapshot: snapshot,

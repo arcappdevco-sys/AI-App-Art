@@ -114,6 +114,7 @@ export default function StoryboardHeroNode({
   const model = typeof params.model === "string" ? params.model : "";
   const ratio = typeof params.aspectRatio === "string" ? params.aspectRatio : "";
   const style = typeof params.style === "string" ? params.style : "";
+  const multiView = params.firstStoryboardRequired === true;
   const updateParams = (patch: Record<string, unknown>) => {
     try {
       const node = getNode(id);
@@ -212,13 +213,14 @@ export default function StoryboardHeroNode({
       setError(caught instanceof Error ? caught.message : "Could not create the reference sheet node.");
     }
   };
-  const openLocationVideo = () => {
+  const openVideo = () => {
     try {
-      if (!approvedMatches) throw new Error("Approve an active location image first.");
+      if (!approvedMatches) throw new Error(`Approve an active ${locationMode ? "location image" : "character sheet"} first.`);
       const source = getNode(id);
-      if (!source) throw new Error("Location image node not found.");
+      if (!source) throw new Error("Image node not found.");
+      const videoType = locationMode ? "storyboard2/location-video" : "storyboard2/turnaround-video";
       const existing = edges.find((edge) => edge.source === id && edge.sourceHandle === "image"
-        && edge.targetHandle === "sheet" && getNode(edge.target)?.data.type === "storyboard2/location-video");
+        && edge.targetHandle === "sheet" && getNode(edge.target)?.data.type === videoType);
       if (existing) {
         void fitView({ nodes: [{ id: existing.target }], padding: 0.2, duration: 300 });
         return;
@@ -226,21 +228,26 @@ export default function StoryboardHeroNode({
       const position = availableStoryboardPosition(getNodes(), {
         x: source.position.x, y: source.position.y + (source.measured?.height ?? source.height ?? 500) + 100,
       });
-      const node = createWorkflowNodes("storyboard2/location-video", registry, position).nodes[0];
-      if (!node) throw new Error("Could not create the location video node.");
+      const node = createWorkflowNodes(videoType, registry, position).nodes[0];
+      if (!node) throw new Error("Could not create the video node.");
       addNodes(node);
       addEdges({ id: `${id}-${node.id}-video`, source: id, sourceHandle: "image", target: node.id, targetHandle: "sheet" });
       setError("");
       window.requestAnimationFrame(() => { void fitView({ nodes: [{ id: node.id }], padding: 0.2, duration: 300 }); });
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not create the location video node.");
+      setError(caught instanceof Error ? caught.message : "Could not create the video node.");
     }
   };
   return (
     <div className="ff-node ff-storyboard-hero-node">
-      <Handle type="target" position={Position.Top} id={locationMode ? "locations" : "characters"} />
-      <div className="ff-head"><span className="ff-node-label">{locationMode ? "Location image" : "Hero image"}</span></div>
-      <div className="ff-node-hint">{locationMode ? "Generate and compare establishing images for an approved location." : "One full-body visual anchor for an approved character."}</div>
+      <Handle type="target" position={Position.Top} id={locationMode ? "locations" : "characters"}
+        style={{ left: params.firstStoryboardRequired ? "30%" : "50%" }} />
+      {params.firstStoryboardRequired === true && <Handle type="target" position={Position.Top} id="storyboard" style={{ left: "70%" }} />}
+      <div className="ff-head"><span className="ff-node-label">{multiView ? locationMode ? "Location sheet" : "Character sheet" : locationMode ? "Location image" : "Hero image"}</span></div>
+      <div className="ff-node-hint">{multiView
+        ? locationMode ? "One image with exterior front, side and interior views." : "One image with front, side, 3/4 and back views."
+        : locationMode ? "Generate and compare establishing images for an approved location." : "One full-body visual anchor for an approved character."}</div>
+      {params.firstStoryboardRequired === true && <div className="ff-node-hint">The connected first storyboard is sent as a visual reference.</div>}
       {sourceError && <div className="ff-node-warning" role="alert">{sourceError}</div>}
       <label className="ff-param">
         <span>Approved {locationMode ? "location" : "character"}</span>
@@ -256,7 +263,8 @@ export default function StoryboardHeroNode({
         <span>Image model</span>
         <select className="nodrag" aria-label="Hero image model" value={model} disabled={running}
           onChange={(event) => updateParams({ model: event.target.value })}>
-          {HERO_MODELS.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+          {HERO_MODELS.filter((item) => !params.firstStoryboardRequired || item.nodeType !== "image/flux-3")
+            .map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select>
       </label>
       <label className="ff-param">
@@ -271,9 +279,13 @@ export default function StoryboardHeroNode({
         <textarea className="nodrag nowheel" aria-label="Hero visual style" rows={3} maxLength={2000}
           value={style} disabled={running} onChange={(event) => updateParams({ style: event.target.value })} />
       </label>
+      {locationMode && multiView && <label className="ff-param">
+        <span><input type="checkbox" className="nodrag" checked={params.includeTopView === true} disabled={running}
+          onChange={(event) => updateParams({ includeTopView: event.target.checked })} /> Include overhead top view</span>
+      </label>}
       <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running || !selected}
-          onClick={() => { void generate(id); }}>{running ? "Working…" : locationMode ? "Generate location image" : "Generate hero image"}</button>
+          onClick={() => { void generate(id); }}>{running ? "Working…" : multiView ? `Generate ${locationMode ? "location" : "character"} sheet` : locationMode ? "Generate location image" : "Generate hero image"}</button>
       </div>
       <div className="ff-node-hint">Sends the {locationMode ? "location" : "character"} description and style to the selected provider. Charges may apply.</div>
       {isRecord(params.heroJob) && typeof params.heroJob.prediction_id === "string" && (
@@ -281,14 +293,14 @@ export default function StoryboardHeroNode({
           {typeof params.heroJob.last_status === "string" ? ` · ${params.heroJob.last_status}` : ""}</div>
       )}
       {locationMode && versions.length > 0 && <>
-        <div className="ff-node-hint">Saved location images: {versions.length}. Approve one to use it for the video or optional reference sheet.</div>
+        <div className="ff-node-hint">Saved location images: {versions.length}. Approve one to use it downstream.</div>
         <div className="ff-storyboard-review-list nodrag nowheel">
           {[...versions].reverse().map((version, index) => {
             const matches = Boolean(selected && version.characterSnapshot === heroCharacterSnapshot(selected));
             const isApproved = approved?.assetId === version.assetId;
             return <section className="ff-storyboard-review-character" key={version.assetId}>
               <HeroPreview key={`${projectKey}:${version.assetId}`} asset={version}
-                label={`Location image ${versions.length - index}${isApproved ? " · Approved" : ""}`}
+                label={`Location ${version.layout === "location-sheet" ? `sheet${version.includesTopView ? " (with top view)" : ""}` : "image"} ${versions.length - index}${isApproved ? " · Approved" : ""}`}
                 loadFile={loadFile} projectKey={projectKey} onLoaded={(assetId, loaded) => {
                   setLoadedVersions((current) => {
                     const next = new Set(current);
@@ -310,39 +322,44 @@ export default function StoryboardHeroNode({
       </>}
       {!locationMode && candidate && (
         <>
-          <HeroPreview key={`${projectKey}:${candidate.assetId}`} asset={candidate} label={locationMode ? "New location image candidate" : "New hero candidate"}
+          <HeroPreview key={`${projectKey}:${candidate.assetId}`} asset={candidate} label={candidate.layout === "character-sheet" ? "New character sheet candidate" : "New hero candidate"}
             loadFile={loadFile} projectKey={projectKey} onLoaded={(assetId, loaded) =>
               setLoadedCandidate(loaded ? `${projectKey}:${assetId}` : "")} />
           {!candidateMatches && <div className="ff-node-warning">This candidate is for a different or changed {locationMode ? "location" : "character"} and cannot be approved.</div>}
           <div className="ff-param">
             <button type="button" className="ff-node-run nodrag"
               disabled={running || !candidateMatches || loadedCandidate !== `${projectKey}:${candidate.assetId}` || approved?.assetId === candidate.assetId}
-              onClick={() => approve()}>{approved?.assetId === candidate.assetId ? "Hero approved" : "Approve hero"}</button>
+              onClick={() => approve()}>{candidate.layout === "character-sheet"
+                ? approved?.assetId === candidate.assetId ? "Character sheet approved" : "Approve character sheet"
+                : approved?.assetId === candidate.assetId ? "Hero approved" : "Approve hero"}</button>
           </div>
         </>
       )}
       {!locationMode && approved && approved.assetId !== candidate?.assetId && (
-        <HeroPreview key={`${projectKey}:${approved.assetId}`} asset={approved} label={locationMode ? "Previously approved location image" : "Previously approved hero"}
+        <HeroPreview key={`${projectKey}:${approved.assetId}`} asset={approved} label={approved.layout === "character-sheet" ? "Previously approved character sheet" : "Previously approved hero"}
           loadFile={loadFile} projectKey={projectKey} />
       )}
       {approved && !approvedMatches && <div className="ff-node-warning">The saved approval is inactive because the {locationMode ? "location" : "character"} changed or is no longer approved.</div>}
-      {approvedMatches && <div className="ff-node-hint" role="status">Approved {locationMode ? "location image" : "hero"} is ready as an image output.</div>}
-      {approvedMatches && locationMode && <div className="ff-param">
-        <button type="button" className="ff-node-run nodrag" disabled={running}
-          onClick={openLocationVideo}>Add / open 360° location video</button>
+      {multiView && !locationMode && approvedMatches && !approved?.layout && <div className="ff-node-hint">
+        This is an older single-view hero. Generate and approve a character sheet to connect it directly to the updated storyboard.
       </div>}
-      {approvedMatches && <div className="ff-param">
+      {approvedMatches && <div className="ff-node-hint" role="status">Approved {approved?.layout === "character-sheet" ? "character sheet" : approved?.layout === "location-sheet" ? "location sheet" : locationMode ? "location image" : "hero"} is ready as an image output.</div>}
+      {approvedMatches && (locationMode || approved?.layout === "character-sheet") && <div className="ff-param">
+        <button type="button" className="ff-node-run nodrag" disabled={running}
+          onClick={openVideo}>{locationMode ? "Add / open 360° location video" : "Add / open turnaround video"}</button>
+      </div>}
+      {approvedMatches && !approved?.layout && <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running}
           onClick={openSheet}>Add / open {locationMode ? "optional reference sheet" : "reference sheet"}</button>
       </div>}
       {approved && <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running}
-          onClick={() => updateParams({ approvedHero: null })}>Remove {locationMode ? "location image" : "hero"} approval</button>
+          onClick={() => updateParams({ approvedHero: null })}>Remove {approved.layout ? "sheet" : locationMode ? "location image" : "hero"} approval</button>
       </div>}
       {(error || assetError || (log && log !== "cached" && status !== "running")) && <div className="ff-node-warning" role="alert">{error || assetError || log}</div>}
       {!error && !assetError && log && status === "running" && <div className="ff-node-hint" role="status">{log}</div>}
       {!error && !assetError && log === "cached" && <div className="ff-node-hint" role="status">Using the saved hero.</div>}
-      <div className="ff-node-hint">Output: approved {locationMode ? "location image" : "hero image"}.</div>
+      <div className="ff-node-hint">Output: approved {approved?.layout ? "sheet" : locationMode ? "location image" : "hero image"}.</div>
       <Handle type="source" position={Position.Bottom} id="image" />
     </div>
   );

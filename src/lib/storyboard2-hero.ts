@@ -1,4 +1,5 @@
 import { approvedCharacterOutput } from "./storyboard2-character-review";
+import { buildStoryboardCharacterSheetPrompt } from "./StoryboardFrameGeneration";
 import type { StoryboardCharacterCandidate } from "./storyboard-character-analysis";
 
 export type HeroCharacter = Pick<StoryboardCharacterCandidate, "name" | "aliases" | "visualDescription"> & { id: string };
@@ -7,6 +8,8 @@ export type HeroAsset = {
   characterSnapshot: string;
   model: string;
   createdAt: number;
+  layout?: "character-sheet" | "location-sheet";
+  includesTopView?: boolean;
 };
 
 export const HERO_MODELS = [
@@ -38,7 +41,9 @@ export function parseHeroAsset(value: unknown): HeroAsset {
   if (!isRecord(value) || typeof value.assetId !== "string" || !value.assetId
     || typeof value.characterSnapshot !== "string" || !value.characterSnapshot
     || typeof value.model !== "string" || !HERO_MODELS.some((model) => model.id === value.model)
-    || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) {
+    || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)
+    || (value.layout !== undefined && value.layout !== "character-sheet" && value.layout !== "location-sheet")
+    || (value.includesTopView !== undefined && (value.layout !== "location-sheet" || typeof value.includesTopView !== "boolean"))) {
     throw new Error("The saved hero image record is invalid.");
   }
   return {
@@ -46,7 +51,17 @@ export function parseHeroAsset(value: unknown): HeroAsset {
     characterSnapshot: value.characterSnapshot,
     model: value.model,
     createdAt: value.createdAt,
+    ...(value.layout === "character-sheet" || value.layout === "location-sheet" ? { layout: value.layout } : {}),
+    ...(typeof value.includesTopView === "boolean" ? { includesTopView: value.includesTopView } : {}),
   };
+}
+
+export function buildCharacterMultiViewPrompt(character: HeroCharacter, style: unknown): string {
+  if (typeof style !== "string" || style.length > 2000) throw new Error("Visual style must be 2,000 characters or fewer.");
+  return [
+    buildStoryboardCharacterSheetPrompt(character, undefined, true),
+    style.trim() ? `Visual style: ${style.trim()}.` : "",
+  ].filter(Boolean).join(" ");
 }
 
 export function buildHeroPrompt(character: HeroCharacter, style: unknown): string {
@@ -114,6 +129,19 @@ export function connectedHeroCharacters(
     throw new Error("Connect the review to both outputs of the same script node.");
   }
   return approvedCharacterOutput(review.data.params.review, script.data.params.script, script.data.params.analysis).characters;
+}
+
+export function connectedCharacterHeroSource(
+  heroNodeId: string, nodes: readonly HeroGraphNode[], edges: readonly HeroGraphEdge[],
+) {
+  const hero = nodes.find((node) => node.id === heroNodeId);
+  if (hero?.data.type !== "storyboard2/hero" || !isRecord(hero.data.params)) throw new Error("Connect a character image node.");
+  const params = hero.data.params;
+  const character = connectedHeroCharacters(heroNodeId, nodes, edges).find((item) => item.id === params.characterId);
+  if (!character || !params.approvedHero) throw new Error("Approve the connected character image first.");
+  const asset = parseHeroAsset(params.approvedHero);
+  if (asset.characterSnapshot !== heroCharacterSnapshot(character)) throw new Error("The character image is inactive because the character changed.");
+  return { heroNodeId, character, asset };
 }
 
 export function approvedHeroOutput(params: Record<string, unknown>, characters: unknown): string {

@@ -7,7 +7,7 @@ import { VEO_MODELS } from "./veo";
 import { OMNI_MODELS } from "./omni";
 import { getVideoDurationChoices } from "./workflow-node-factory";
 import { estimateNodeCost } from "./runModeLowSettings";
-import type { HeroCharacter } from "./storyboard2-hero";
+import type { HeroAsset, HeroCharacter } from "./storyboard2-hero";
 import type { NodeDef } from "./types";
 
 type VideoOption = {
@@ -43,6 +43,16 @@ export const TURNAROUND_VIDEO_MODELS: VideoOption[] = [
   } as VideoOption)),
   ...options("video/google-omni", OMNI_MODELS, "references"),
 ];
+
+export function isMultiViewVideoSource(asset: HeroAsset): boolean {
+  return asset.layout === "character-sheet" || asset.layout === "location-sheet";
+}
+
+export function validateMultiViewVideoModel(asset: HeroAsset, option: VideoOption): void {
+  if (isMultiViewVideoSource(asset) && option.mode !== "references") {
+    throw new Error("Choose a reference-to-video model for a multi-view sheet; a sheet cannot be used as a single starting frame.");
+  }
+}
 
 function turnaroundVideoBaseParams(option: VideoOption, definitions: Record<string, NodeDef>) {
   if (option.unavailable) throw new Error(option.unavailable);
@@ -115,12 +125,15 @@ export function turnaroundVideoSettings(
 }
 
 export function turnaroundVideoRequest(option: VideoOption, definitions: Record<string, NodeDef>,
-  character: HeroCharacter, hero: string, sheet: string, selectedDuration?: unknown, selectedResolution?: unknown) {
+  character: HeroCharacter, hero: string, sheet: string, selectedDuration?: unknown, selectedResolution?: unknown,
+  directSheetReference = false) {
   if (!character.name.trim() || !character.visualDescription.trim()) throw new Error("The character needs a name and description.");
+  if (directSheetReference && option.mode !== "references") throw new Error("Choose a reference-to-video model for a multi-view sheet; a sheet cannot be used as a single starting frame.");
   const prompt = [
     `Create a full-body 360-degree video turnaround of ${character.name.trim()}.`,
     `Character appearance: ${character.visualDescription.trim()}.`,
-    option.mode === "references" ? "Use the hero image for identity and the reference sheet for the character's design from every angle." : "Use the hero image for the character's identity and appearance.",
+    directSheetReference ? "Use the supplied multi-view character sheet as a visual reference for the character's identity and design from every angle."
+      : option.mode === "references" ? "Use the hero image for identity and the reference sheet for the character's design from every angle." : "Use the hero image for the character's identity and appearance.",
     "Show one character standing in a neutral pose, rotating smoothly through a complete 360 degrees, showing front, side and back before returning to the front. Keep the entire character in frame, the camera fixed, scale consistent, and the background plain. Preserve character details and clothing throughout. No text, cuts, extra characters or panels.",
   ].join(" ");
   return turnaroundVideoRequestForPrompt(option, definitions, prompt, hero, sheet, selectedDuration, selectedResolution);
@@ -147,6 +160,7 @@ export type TurnaroundVideoAsset = {
   durationSeconds?: number;
   resolution?: string;
   cameraMotion?: "pan" | "orbit";
+  sourceKind?: "character-sheet";
 };
 
 export function parseTurnaroundVideoAsset(value: unknown): TurnaroundVideoAsset {
@@ -154,12 +168,13 @@ export function parseTurnaroundVideoAsset(value: unknown): TurnaroundVideoAsset 
   const asset = value as Record<string, unknown>;
   if (["assetId", "heroAssetId", "characterSnapshot", "model"].some(
     (key) => typeof asset[key] !== "string" || !asset[key],
-  ) || (asset.sheetAssetId === undefined ? asset.cameraMotion === undefined
+  ) || (asset.sheetAssetId === undefined ? asset.cameraMotion === undefined && asset.sourceKind !== "character-sheet"
     : typeof asset.sheetAssetId !== "string" || !asset.sheetAssetId)
     || (asset.durationSeconds !== undefined && (typeof asset.durationSeconds !== "number"
     || !Number.isInteger(asset.durationSeconds) || asset.durationSeconds <= 0))
     || (asset.resolution !== undefined && (typeof asset.resolution !== "string" || !asset.resolution.trim()))
-    || (asset.cameraMotion !== undefined && asset.cameraMotion !== "pan" && asset.cameraMotion !== "orbit")) {
+    || (asset.cameraMotion !== undefined && asset.cameraMotion !== "pan" && asset.cameraMotion !== "orbit")
+    || (asset.sourceKind !== undefined && (asset.sourceKind !== "character-sheet" || asset.sheetAssetId !== undefined || asset.cameraMotion !== undefined))) {
     throw new Error("The saved turnaround video is invalid.");
   }
   return { assetId: String(asset.assetId), heroAssetId: String(asset.heroAssetId),
@@ -167,5 +182,6 @@ export function parseTurnaroundVideoAsset(value: unknown): TurnaroundVideoAsset 
     characterSnapshot: String(asset.characterSnapshot), model: String(asset.model),
     ...(typeof asset.durationSeconds === "number" ? { durationSeconds: asset.durationSeconds } : {}),
     ...(typeof asset.resolution === "string" ? { resolution: asset.resolution } : {}),
-    ...(asset.cameraMotion === "pan" || asset.cameraMotion === "orbit" ? { cameraMotion: asset.cameraMotion } : {}) };
+    ...(asset.cameraMotion === "pan" || asset.cameraMotion === "orbit" ? { cameraMotion: asset.cameraMotion } : {}),
+    ...(asset.sourceKind === "character-sheet" ? { sourceKind: asset.sourceKind } : {}) };
 }

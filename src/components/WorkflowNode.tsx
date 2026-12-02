@@ -49,6 +49,7 @@ export const WorkflowRunContext = createContext<{
   openPromptChat: (context: OllamaPromptContextInput) => void;
   sendCharacterSheet: (nodeId: string, sourceUrl: string) => Promise<void>;
   analyzeStoryboardScript: (nodeId: string, locationsOnly?: boolean) => void;
+  generateLocationDescription: (nodeId: string, locationId: string) => Promise<void>;
   generateStoryboard2Shots: (nodeId: string) => Promise<void>;
   generateStoryboard2Hero: (nodeId: string) => Promise<void>;
   generateStoryboard2Shot: (nodeId: string) => Promise<void>;
@@ -384,7 +385,8 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
   }
   if (d.type === "storyboard2/location-review") {
     return <StoryboardLocationReviewNode id={id} params={d.params} outputs={d.outputs}
-      running={Boolean(runControl?.isRunning)} log={typeof d.log === "string" ? d.log : ""} />;
+      running={Boolean(runControl?.isRunning)} log={typeof d.log === "string" ? d.log : ""}
+      generateDescription={runControl?.generateLocationDescription} />;
   }
   if (d.type === "storyboard2/shot-breakdown" && runControl) {
     return <StoryboardShotBreakdownNode id={id} params={d.params} outputs={d.outputs} running={runControl.isRunning}
@@ -407,7 +409,8 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
       generate={runControl.generateStoryboard2SheetBoard} />;
   }
   if (d.type === "storyboard2/storyboard-image" && runControl) {
-    return <StoryboardSheetImageNode params={d.params} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+    return <StoryboardSheetImageNode id={id} params={d.params} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey}
+      running={runControl.isRunning} onAnalyze={runControl.analyzeStoryboardScript} />;
   }
   if (["storyboard2/hero", "storyboard2/location-hero"].includes(d.type) && runControl) {
     return <StoryboardHeroNode id={id} params={d.params} running={runControl.isRunning}

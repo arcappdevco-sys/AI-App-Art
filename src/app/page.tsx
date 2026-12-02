@@ -89,21 +89,23 @@ import { loadApprovedCharacterReferenceImage, loadCharacterReferenceFile } from 
 import { buildStoryboardCharacterSheetPrompt } from "@/lib/StoryboardFrameGeneration";
 import { storyboardImageDataUrl, storyboardReferenceImageDataUrl } from "@/lib/StoryboardImages";
 import {
-  buildHeroPrompt, connectedHeroCharacters, HERO_MODELS, HERO_RATIOS, heroCharacterSnapshot, parseHeroAsset,
+  buildCharacterMultiViewPrompt, buildHeroPrompt, connectedHeroCharacters, HERO_MODELS, HERO_RATIOS, heroCharacterSnapshot, parseHeroAsset,
 } from "@/lib/storyboard2-hero";
 import { buildReferenceSheetPrompt, connectedSheetSource, parseSheetAsset, SHEET_MODELS } from "@/lib/storyboard2-sheet";
-import { connectedTurnaroundSource } from "@/lib/storyboard2-turnaround";
-import { TURNAROUND_VIDEO_MODELS, turnaroundVideoRequest, turnaroundVideoRequestForPrompt, turnaroundVideoSettings } from "@/lib/storyboard2-turnaround-video";
+import { connectedCharacterVideoSource } from "@/lib/storyboard2-turnaround";
+import { isMultiViewVideoSource, TURNAROUND_VIDEO_MODELS, turnaroundVideoRequest, turnaroundVideoRequestForPrompt, turnaroundVideoSettings, validateMultiViewVideoModel } from "@/lib/storyboard2-turnaround-video";
 import {
-  appendLocationImageVersion, buildLocationHeroPrompt, buildLocationSheetPrompt, buildLocationVideoPrompt, connectedLocationHeroes,
+  appendLocationImageVersion, buildLocationHeroPrompt, buildLocationMultiViewPrompt, buildLocationSheetPrompt, buildLocationVideoPrompt, connectedLocationHeroes,
   connectedLocationSheetSource, connectedLocationVideoSource, locationImageVersions, locationVideoMotion,
 } from "@/lib/storyboard2-location-assets";
 import { normalizeShotBreakdown, verifyNumberedShots } from "@/lib/storyboard2-shot-breakdown";
 import { appendFrameVersion, shotFramePlan, storyboardShotNodes, frameVersions } from "@/lib/storyboard2-frames";
-import { storyboardSheetPlan } from "@/lib/storyboard2-sheet-board";
+import { firstStoryboardReference, storyboardSheetPlan } from "@/lib/storyboard2-sheet-board";
+import { adjustAutomaticStoryboardPosition, automaticUpdatedStoryboard } from "@/lib/storyboard2-auto-board";
 import { inspectImageDataUrlMetadata } from "@/lib/project-media-browser";
 import { normalizeStoryboardCharacterAnalysis } from "@/lib/storyboard-character-analysis";
-import { normalizeLocationAnalysis } from "@/lib/storyboard2-location-review";
+import { applyLocationDescription, approvedLocationOutput, locationDescriptionTarget, normalizeLocationAnalysis } from "@/lib/storyboard2-location-review";
+import { splitLocationDescription } from "@/lib/storyboard2-location-description";
 import {
   createUnknownMediaAssetMetadata,
   workflowOutputMediaId,
@@ -875,6 +877,43 @@ export default function Page() {
   const storyboardVideoCandidates = useMemo(() => activeWorkflowId
     ? collectStoryboardVideoCandidates(activeWorkflowId, nodes, edges, registry)
     : [], [activeWorkflowId, edges, nodes]);
+
+  useEffect(() => {
+    if (!storageReady || activeView !== "storyboard2" || !activeWorkflowId
+      || loadedWorkflowSessionKey.current !== workflowSessionKey || isRunning) return;
+    const frame = window.requestAnimationFrame(() => {
+      const flow = groupFlowRef.current;
+      if (!flow || activeWorkflowIdRef.current !== activeWorkflowId) return;
+      try {
+        const plan = automaticUpdatedStoryboard(flow.getNodes(), flow.getEdges());
+        if (!plan) {
+          const adjustment = adjustAutomaticStoryboardPosition(flow.getNodes(), flow.getEdges());
+          if (adjustment) setNodes((current) => current.map((node) =>
+            node.id === adjustment.boardId && isRecord(node.data.params)
+              ? { ...node, position: adjustment.position,
+                data: { ...node.data, params: { ...node.data.params, autoPlacement: adjustment.position } } }
+              : node));
+          return;
+        }
+        const previousBoard = flow.getNode(plan.board.id);
+        const focusBoard = plan.isNew || (previousBoard && (previousBoard.position.x !== plan.board.position.x
+          || previousBoard.position.y !== plan.board.position.y));
+        setNodes((current) => [
+          ...current.map((node) => node.id === plan.imageId && isRecord(node.data.params)
+            ? { ...node, data: { ...node.data, params: { ...node.data.params, autoUpdatedStoryboardHandled: true } } }
+            : node.id === plan.board.id && !plan.isNew ? { ...node, position: plan.board.position, data: plan.board.data } : node),
+          ...(plan.isNew ? [plan.board] : []),
+        ]);
+        if (plan.edges.length) setEdges((current) => [...current, ...plan.edges]);
+        if (focusBoard) window.requestAnimationFrame(() => {
+          void flow.fitView({ nodes: [{ id: plan.board.id }], padding: 0.2, duration: 300 });
+        });
+      } catch (error) {
+        setStorageError(error instanceof Error ? error.message : "Could not prepare the updated storyboard.");
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeView, activeWorkflowId, edges, isRunning, nodes, setEdges, setNodes, storageReady, workflowSessionKey]);
 
   useEffect(() => {
     if (!storageReady || !activeWorkflowId) return;
@@ -2137,6 +2176,63 @@ export default function Page() {
     }
   };
 
+  const generateLocationDescription = async (nodeId: string, locationId: string) => {
+    if (runInProgress.current) return;
+    let started = false;
+    const workflowId = activeWorkflowIdRef.current;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    try {
+      const flow = groupFlowRef.current;
+      if (!flow) throw new Error("Location review is unavailable.");
+      const target = locationDescriptionTarget(nodeId, locationId, flow.getNodes(), flow.getEdges());
+      const signature = JSON.stringify(target);
+      if (!window.confirm(`Generate a description for ${target.location.name}? The full script and location name will be sent to Atlas Cloud or Google Gemini, depending on which key is configured. One provider request will be made and charges may apply.${target.location.description ? " This replaces the existing description and removes its approval." : ""}`)) return;
+      started = true;
+      runInProgress.current = true;
+      setIsRunning(true);
+      const controller = new AbortController();
+      abort.current = controller;
+      patch(nodeId, { status: "running", log: "Generating location description…" });
+      const response = await fetch("/api/storyboard/describe-location", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script: target.script, locationName: target.location.name }), signal: controller.signal,
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) throw new Error(isRecord(result) && typeof result.error === "string"
+        ? result.error : `Location description failed (${response.status}).`);
+      if (!isRecord(result) || typeof result.description !== "string"
+        || (result.assumptions !== undefined && typeof result.assumptions !== "string")) {
+        throw new Error("The generated location description is invalid.");
+      }
+      const parsed = splitLocationDescription(result.description);
+      if (parsed.assumptions !== undefined) throw new Error("The generated description contains an unexpected assumptions marker.");
+      const currentFlow = groupFlowRef.current;
+      controller.signal.throwIfAborted();
+      if (activeWorkflowIdRef.current !== workflowId || (projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+        || !currentFlow || JSON.stringify(locationDescriptionTarget(nodeId, locationId, currentFlow.getNodes(), currentFlow.getEdges())) !== signature) {
+        throw new Error("The project, workflow, script or location review changed. Generate the description again.");
+      }
+      const next = applyLocationDescription(target.review, locationId, parsed.description, result.assumptions);
+      const outputs = next.locations.some((location) => location.approved)
+        ? { locations: JSON.stringify(approvedLocationOutput(next, target.script, next.sourceAnalysis)) } : {};
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, review: next }, outputs, status: "done", log: "" } }
+        : item));
+      cache.current.clear();
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "Could not generate the location description.";
+      if (activeWorkflowIdRef.current === workflowId && (projectSessionRef.current?.sessionKey ?? "local") === sessionKey
+        && groupFlowRef.current?.getNode(nodeId)) patch(nodeId, { status: "error", log: message });
+      else { setStorageStatus("Unable to save location description"); setStorageError(message); }
+    } finally {
+      if (started) {
+        abort.current = null;
+        runInProgress.current = false;
+        setIsRunning(false);
+      }
+    }
+  };
+
   const generateStoryboard2Shots = async (nodeId: string) => {
     if (runInProgress.current) return;
     const flow = groupFlowRef.current;
@@ -2228,10 +2324,28 @@ export default function Page() {
       }
       const aspectRatio = params.aspectRatio;
       const style = params.style;
-      const prompt = (locationMode ? buildLocationHeroPrompt : buildHeroPrompt)(character, style);
+      const multiView = params.firstStoryboardRequired === true;
+      if (locationMode && multiView && params.includeTopView !== undefined && typeof params.includeTopView !== "boolean") {
+        throw new Error("The top view setting is invalid.");
+      }
+      const selectedTopView = params.includeTopView;
+      const includeTopView = params.includeTopView === true;
+      const firstStoryboard = params.firstStoryboardRequired
+        ? firstStoryboardReference(nodeId, flow.getNodes(), flow.getEdges()) : null;
+      if (firstStoryboard) {
+        const review = flow.getEdges().find((edge) => edge.target === nodeId
+          && edge.targetHandle === (locationMode ? "locations" : "characters"));
+        const script = flow.getEdges().find((edge) => edge.target === review?.source && edge.targetHandle === "script");
+        if (script?.source !== firstStoryboard.scriptId) throw new Error("The first storyboard must belong to the same script.");
+      }
+      const prompt = (multiView
+        ? locationMode ? buildLocationMultiViewPrompt(character, style, includeTopView) : buildCharacterMultiViewPrompt(character, style)
+        : (locationMode ? buildLocationHeroPrompt : buildHeroPrompt)(character, style))
+        + (firstStoryboard ? ` Use the supplied first storyboard image as a visual reference for ${character.name}.` : "");
       const snapshot = heroCharacterSnapshot(character);
       if (locationMode) locationImageVersions(params);
-      if (!window.confirm(`Generate ${locationMode ? "a location image" : "a hero"} for ${character.name} using ${model.label}? The ${locationMode ? "location" : "character"} description and visual style will be sent to that provider and charges may apply.${locationMode ? " Existing location images will be kept." : params.candidateHero ? " This replaces the displayed candidate; the approved image is kept." : ""}`)) return;
+      if (firstStoryboard && model.nodeType === FLUX3_NODE_TYPE) throw new Error("Choose a Nano Banana image model to use the first storyboard as a reference.");
+      if (!window.confirm(`Generate ${multiView ? `a multi-view ${locationMode ? "location" : "character"} sheet` : locationMode ? "a location image" : "a hero"} for ${character.name} using ${model.label}? The ${locationMode ? "location" : "character"} description, visual style${firstStoryboard ? " and first storyboard image" : ""} will be sent to that provider and charges may apply.${locationMode ? " Existing location images will be kept." : params.candidateHero ? " This replaces the displayed candidate; the approved image is kept." : ""}`)) return;
       const checkTarget = () => {
         const currentFlow = groupFlowRef.current;
         const current = currentFlow?.getNode(nodeId);
@@ -2239,13 +2353,20 @@ export default function Page() {
           || activeWorkflowIdRef.current !== workflowId || !currentFlow
           || !current || current.data.type !== nodeType || !isRecord(current.data.params)
           || current.data.params.characterId !== character.id || current.data.params.model !== model.id
-          || current.data.params.aspectRatio !== aspectRatio || current.data.params.style !== style) {
+          || current.data.params.aspectRatio !== aspectRatio || current.data.params.style !== style
+          || (current.data.params.firstStoryboardRequired === true) !== multiView
+          || (locationMode && multiView && current.data.params.includeTopView !== selectedTopView)) {
           throw new Error("The project, workflow, or hero settings changed. Please generate again.");
         }
         const currentCharacter = (locationMode ? connectedLocationHeroes : connectedHeroCharacters)(nodeId, currentFlow.getNodes(), currentFlow.getEdges())
           .find((item) => item.id === character.id);
         if (!currentCharacter || heroCharacterSnapshot(currentCharacter) !== snapshot) {
           throw new Error("The character changed or lost approval while the image was generating.");
+        }
+        if (firstStoryboard) {
+          const currentFirst = firstStoryboardReference(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
+          if (currentFirst.assetId !== firstStoryboard.assetId || currentFirst.nodeId !== firstStoryboard.nodeId
+            || currentFirst.scriptId !== firstStoryboard.scriptId) throw new Error("The first storyboard changed. Please generate again.");
         }
       };
       runInProgress.current = true;
@@ -2261,8 +2382,13 @@ export default function Page() {
       const providerParams = model.nodeType === FLUX3_NODE_TYPE
         ? { ...FLUX3_DEFAULTS, aspect_ratio: aspectRatio }
         : { model: model.model, aspect_ratio: aspectRatio, num_images: 1 };
+      const firstImage = firstStoryboard
+        ? await storyboardReferenceImageDataUrl(await loadCharacterReferenceFile(firstStoryboard.assetId, projectSessionRef.current))
+        : undefined;
+      controller.signal.throwIfAborted();
+      checkTarget();
       const result = await definition.execute({
-        inputs: { prompt }, params: providerParams, signal: controller.signal,
+        inputs: { prompt, ...(firstImage ? { image1: firstImage } : {}) }, params: providerParams, signal: controller.signal,
         log: (message) => patch(nodeId, { status: "running", log: message }),
         updateParams: (job) => setNodes((current) => current.map((item) => {
           if (item.id !== nodeId || !isRecord(item.data.params)) return item;
@@ -2291,7 +2417,9 @@ export default function Page() {
       const assetId = await saveCharacterReferenceAsset(new File([normalized], file.name, { type: normalized.type }), metadata);
       controller.signal.throwIfAborted();
       checkTarget();
-      const candidateHero = { assetId, characterSnapshot: snapshot, model: model.id, createdAt: Date.now() };
+      const candidateHero = { assetId, characterSnapshot: snapshot, model: model.id, createdAt: Date.now(),
+        ...(multiView ? locationMode ? { layout: "location-sheet" as const, includesTopView: includeTopView }
+          : { layout: "character-sheet" as const } : {}) };
       const currentParams = groupFlowRef.current?.getNode(nodeId)?.data.params;
       if (!isRecord(currentParams)) throw new Error("The image node is no longer available.");
       const versions = locationMode ? appendLocationImageVersion(currentParams, candidateHero) : null;
@@ -2435,7 +2563,7 @@ export default function Page() {
       const flow = groupFlowRef.current;
       if (!flow) throw new Error("Storyboard node not found.");
       const plan = storyboardSheetPlan(nodeId, flow.getNodes(), flow.getEdges());
-      if (!window.confirm(`Generate one storyboard image using ${plan.model.label}? The script and ${plan.references.length} approved reference images will be sent to that provider. Charges may apply. Existing storyboard images are kept.`)) return;
+      if (!window.confirm(`Generate one storyboard image using ${plan.model.label}? The script${plan.references.length ? ` and ${plan.references.length} reference images` : ""} will be sent to that provider. Charges may apply. Existing storyboard images are kept.`)) return;
       const checkTarget = () => {
         const current = groupFlowRef.current;
         if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
@@ -2494,7 +2622,8 @@ export default function Page() {
       });
       const output = createWorkflowNodes("storyboard2/storyboard-image", registry, position).nodes[0];
       if (!output) throw new Error("Could not create the storyboard image node.");
-      output.data.params = { asset: { assetId, characterSnapshot: "storyboard-sheet", model: plan.model.id, createdAt: Date.now() } };
+      output.data.params = { asset: { assetId, characterSnapshot: "storyboard-sheet", model: plan.model.id, createdAt: Date.now() },
+        ...(plan.stage !== "legacy" ? { stage: plan.stage, sourceScript: plan.script } : {}) };
       setNodes((current) => [...current.map((node) => node.id === nodeId
         ? { ...node, data: { ...node.data, status: "done", log: "" } } : node), output]);
       setEdges((current) => [...current, {
@@ -2683,11 +2812,13 @@ export default function Page() {
       if (!workflowId) throw new Error("Save or select a workflow before generating a turnaround.");
       const locationMode = node.data.type === "storyboard2/location-video";
       const nodeType = node.data.type;
-      const source = (locationMode ? connectedLocationVideoSource : connectedTurnaroundSource)(nodeId, flow.getNodes(), flow.getEdges());
+      const source = (locationMode ? connectedLocationVideoSource : connectedCharacterVideoSource)(nodeId, flow.getNodes(), flow.getEdges());
       const motion = locationMode ? locationVideoMotion(node.data.params.cameraMotion) : null;
       const selectedModel = node.data.params.videoModel;
       const model = TURNAROUND_VIDEO_MODELS.find((item) => item.id === selectedModel);
       if (!model || model.unavailable) throw new Error("Choose an available video model.");
+      const multiViewSource = isMultiViewVideoSource(source.asset);
+      validateMultiViewVideoModel(source.asset, model);
       const selectedDuration = node.data.params.videoDuration;
       const selectedResolution = node.data.params.videoResolution;
       const settings = turnaroundVideoSettings(model, registry, selectedDuration, selectedResolution);
@@ -2699,7 +2830,7 @@ export default function Page() {
       const previousJob = typeof previousJobRecord.prediction_id === "string"
         && !["completed", "succeeded", "success", "failed", "error", "cancelled"].includes(previousStatus)
         ? previousJobRecord.prediction_id : "";
-      if (!window.confirm(`Generate a ${settings.duration}-second 360° ${locationMode ? `location video (${motion === "pan" ? "pan in place" : "orbit"})` : "turnaround"} for ${source.character.name} using ${model.label} at ${settings.resolution ?? "provider-controlled resolution"}? ${cost}, excluding resolution-dependent charges; the provider's final charge may differ.${settings.resolutionWarning ? ` ${settings.resolutionWarning}` : ""} The ${locationMode ? "location" : "character"} description and ${useSheetReference ? "approved image and reference sheet" : "approved image"} will be sent to the provider. Stopping does not cancel billing.${node.data.params.video ? " This replaces the displayed video." : ""}${previousJob ? ` A previous Atlas job (${previousJob}) may have been billed; check its status before retrying.` : ""}`)) return;
+      if (!window.confirm(`Generate a ${settings.duration}-second 360° ${locationMode ? `location video (${motion === "pan" ? "pan in place" : "orbit"})` : "turnaround"} for ${source.character.name} using ${model.label} at ${settings.resolution ?? "provider-controlled resolution"}? ${cost}, excluding resolution-dependent charges; the provider's final charge may differ.${settings.resolutionWarning ? ` ${settings.resolutionWarning}` : ""} The ${locationMode ? "location" : "character"} description and ${useSheetReference ? "approved image and reference sheet" : multiViewSource ? "approved multi-view sheet as a visual reference" : "approved image"} will be sent to the provider. Stopping does not cancel billing.${node.data.params.video ? " This replaces the displayed video." : ""}${previousJob ? ` A previous Atlas job (${previousJob}) may have been billed; check its status before retrying.` : ""}`)) return;
       const checkTarget = () => {
         const currentFlow = groupFlowRef.current;
         const current = currentFlow?.getNode(nodeId);
@@ -2711,7 +2842,7 @@ export default function Page() {
           || (locationMode && current.data.params.cameraMotion !== motion)) {
           throw new Error("The project, workflow or video settings changed during generation.");
         }
-        const latest = (locationMode ? connectedLocationVideoSource : connectedTurnaroundSource)(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
+        const latest = (locationMode ? connectedLocationVideoSource : connectedCharacterVideoSource)(nodeId, currentFlow.getNodes(), currentFlow.getEdges());
         if (latest.sheetNodeId !== source.sheetNodeId || latest.heroNodeId !== source.heroNodeId
           || latest.asset.assetId !== source.asset.assetId || latest.sheet?.assetId !== source.sheet?.assetId
           || heroCharacterSnapshot(latest.character) !== snapshot) {
@@ -2733,9 +2864,10 @@ export default function Page() {
       controller.signal.throwIfAborted();
       checkTarget();
       const request = locationMode
-        ? turnaroundVideoRequestForPrompt(model, registry, buildLocationVideoPrompt(source.character, motion, useSheetReference, model.mode === "references"),
+        ? turnaroundVideoRequestForPrompt(model, registry, buildLocationVideoPrompt(source.character, motion, useSheetReference, model.mode === "references")
+          + (multiViewSource ? " The supplied image is a multi-view sheet: use it only as a visual reference, not as the layout of the video." : ""),
           hero, sheet, selectedDuration, selectedResolution)
-        : turnaroundVideoRequest(model, registry, source.character, hero, sheet, selectedDuration, selectedResolution);
+        : turnaroundVideoRequest(model, registry, source.character, hero, sheet, selectedDuration, selectedResolution, multiViewSource && !source.sheet);
       const result = await request.definition.execute({
         inputs: request.inputs, params: request.params, signal: controller.signal,
         log: (message) => patch(nodeId, { status: "running", log: message }),
@@ -2761,6 +2893,7 @@ export default function Page() {
       checkTarget();
       const video = { assetId: saved.asset.id, heroAssetId: source.asset.assetId,
         ...(source.sheet ? { sheetAssetId: source.sheet.assetId } : {}), characterSnapshot: snapshot, model: model.id, durationSeconds: settings.duration,
+        ...(!locationMode && !source.sheet && multiViewSource ? { sourceKind: "character-sheet" as const } : {}),
         ...(settings.resolution ? { resolution: settings.resolution } : {}), ...(motion ? { cameraMotion: motion } : {}) };
       await refreshProjectMediaAssets();
       controller.signal.throwIfAborted();
@@ -3088,6 +3221,24 @@ export default function Page() {
     setStorageError("");
   };
 
+  const resetStoryboard2 = () => {
+    const activeId = activeWorkflowIdRef.current;
+    const current = workflowsRef.current.find((item) => item.id === activeId && item.workspace === "storyboard2");
+    if (!current) return;
+    if (!window.confirm("Start this Storyboard 2 workflow from scratch? Its canvas nodes and connections will be removed. Other workflows and saved media will be kept.")) return;
+    const starter = createWorkflowNodes("storyboard2/script", registry, { x: 120, y: 80 });
+    const reset: SavedWorkflow = { ...current, ...starter, groups: [], updatedAt: Date.now() };
+    if (!persistWorkflowList(workflowsRef.current.map((item) => item.id === activeId ? reset : item), activeId)) return;
+    setNodes(reset.nodes);
+    setEdges(reset.edges);
+    setGroups([]);
+    setShowValidation(false);
+    setValidationIssues([]);
+    cache.current.clear();
+    setStorageStatus("Storyboard 2 reset; upload a script to begin");
+    setStorageError("");
+  };
+
   const deleteWorkflow = () => {
     const inWorkspace = workflowsRef.current.filter((item) =>
       (item.workspace === "storyboard2") === (activeView === "storyboard2"));
@@ -3360,6 +3511,8 @@ export default function Page() {
           {activeView === "workflow" || activeView === "storyboard2" ? (
             <>
           <button className="ff-toolbar-button" onClick={createWorkflow} disabled={!storageReady || isRunning}>New</button>
+          {activeView === "storyboard2" && <button className="ff-toolbar-button" onClick={resetStoryboard2}
+            disabled={!storageReady || isRunning}>Start fresh</button>}
           <button className="ff-toolbar-button" onClick={deleteWorkflow} disabled={!storageReady || isRunning || workflows.filter((workflow) => (workflow.workspace === "storyboard2") === (activeView === "storyboard2")).length <= 1}>Delete</button>
           <button className="ff-toolbar-button" onClick={autoLayout} disabled={!storageReady || isRunning || nodes.length === 0} title="Arrange connected nodes and group workflows">Auto layout</button>
           <button className="ff-toolbar-button" onClick={clearCanvas} disabled={!storageReady || isRunning}>Clear</button>
@@ -3597,7 +3750,7 @@ export default function Page() {
               <div className="ff-utility-items">
                 {activeView === "storyboard2" && group.title === "Inputs" && (
                   <button className="ff-utility-node" onClick={() => addNode("storyboard2/script")}>
-                    <span>Script, characters and locations</span><span aria-hidden="true">+</span>
+                    <span>Script upload</span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
@@ -3632,7 +3785,7 @@ export default function Page() {
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
                   <button className="ff-utility-node" onClick={() => addNode("storyboard2/storyboard-sheet")}>
-                    <span>Storyboard<small>Connect the script and approved references to create one sheet</small></span><span aria-hidden="true">+</span>
+                    <span>Storyboard (legacy)<small>For older workflows; use the first storyboard image to add the updated storyboard</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
@@ -3686,6 +3839,7 @@ export default function Page() {
           openPromptChat,
           sendCharacterSheet,
           analyzeStoryboardScript: (nodeId, locationsOnly) => { void analyzeStoryboardScript(nodeId, locationsOnly); },
+          generateLocationDescription,
           generateStoryboard2Shots,
           generateStoryboard2Hero,
           generateStoryboard2Shot,
@@ -3756,7 +3910,7 @@ export default function Page() {
           }}
           onConnect={onConnect} isValidConnection={isValidConnection}
           colorMode={uiTheme === "light" ? "light" : "dark"} fitView
-          minZoom={0.5} zoomOnScroll deleteKeyCode={["Backspace", "Delete"]}
+          minZoom={activeView === "storyboard2" ? 0.2 : 0.5} zoomOnScroll deleteKeyCode={["Backspace", "Delete"]}
         >
           <Background gap={28} size={1} />
           <CanvasGroups key={activeWorkflowId} groups={groups} setGroups={setGroups} canvasRef={groupCanvasRef} active={activeView === "workflow" || activeView === "storyboard2"} />

@@ -118,10 +118,14 @@ export default function StoryboardCharacterReviewNode({
       const graph = createWorkflowNodes("storyboard2/hero", registry, { x: source.position.x, y });
       const node = graph.nodes[0];
       if (!node || !isRecord(node.data.params)) throw new Error("Could not create the hero image node.");
-      node.data.params = { ...node.data.params, characterId };
+      const storyboardEdge = edges.find((edge) => edge.target === id && edge.targetHandle === "storyboard" && edge.sourceHandle === "image");
+      if (source.data.params.firstStoryboardRequired === true && !storyboardEdge) throw new Error("Reconnect the first storyboard image before creating a character image.");
+      node.data.params = { ...node.data.params, characterId, ...(storyboardEdge ? { firstStoryboardRequired: true, aspectRatio: "16:9" } : {}) };
       addNodes(node);
-      addEdges({ id: `${id}-${node.id}-characters`, source: id, sourceHandle: "characters",
-        target: node.id, targetHandle: "characters" });
+      addEdges([{ id: `${id}-${node.id}-characters`, source: id, sourceHandle: "characters",
+        target: node.id, targetHandle: "characters" },
+        ...(storyboardEdge ? [{ id: `${storyboardEdge.source}-${node.id}-storyboard`, source: storyboardEdge.source,
+          sourceHandle: "image", target: node.id, targetHandle: "storyboard" }] : [])]);
       setError("");
       window.requestAnimationFrame(() => {
         void fitView({ nodes: [{ id }, { id: node.id }], padding: 0.2, duration: 300 });
@@ -135,8 +139,9 @@ export default function StoryboardCharacterReviewNode({
 
   return (
     <div className="ff-node ff-storyboard-review-node">
-      <Handle type="target" position={Position.Top} id="script" style={{ left: "30%" }} />
-      <Handle type="target" position={Position.Top} id="characters" style={{ left: "70%" }} />
+      <Handle type="target" position={Position.Top} id="script" style={{ left: "20%" }} />
+      <Handle type="target" position={Position.Top} id="characters" style={{ left: "50%" }} />
+      <Handle type="target" position={Position.Top} id="storyboard" style={{ left: "80%" }} />
       <div className="ff-head"><span className="ff-node-label">Character review</span></div>
       <div className="ff-node-hint">Inputs: script · characters (from the same script node)</div>
       {!connected && <div className="ff-node-warning">Connect both inputs to the same script node.</div>}
@@ -195,7 +200,7 @@ export default function StoryboardCharacterReviewNode({
                   {character.approved && !stale && (
                     <div className="ff-param">
                       <button type="button" className="ff-node-run nodrag" disabled={running}
-                        onClick={() => openHero(character.id)}>Add / open hero image</button>
+                        onClick={() => openHero(character.id)}>Add / open {params.firstStoryboardRequired === true ? "character sheet" : "hero image"}</button>
                     </div>
                   )}
                 </section>

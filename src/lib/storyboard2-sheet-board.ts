@@ -1,5 +1,5 @@
 import { connectedLocationHeroes, connectedLocationSheetSource } from "./storyboard2-location-assets";
-import { heroCharacterSnapshot, parseHeroAsset } from "./storyboard2-hero";
+import { connectedCharacterHeroSource, heroCharacterSnapshot, parseHeroAsset } from "./storyboard2-hero";
 import { connectedSheetSource, parseSheetAsset, SHEET_MODELS } from "./storyboard2-sheet";
 
 type GraphNode = { id: string; data: Record<string, unknown> };
@@ -7,6 +7,35 @@ type GraphEdge = { source: string; target: string; sourceHandle?: string | null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function firstStoryboardImage(imageId: string, nodes: readonly GraphNode[], edges: readonly GraphEdge[]) {
+  const image = nodes.find((item) => item.id === imageId);
+  if (image?.data.type !== "storyboard2/storyboard-image" || !isRecord(image.data.params)
+    || image.data.params.stage !== "first") throw new Error("Connect a first storyboard image.");
+  const resultEdges = edges.filter((edge) => edge.target === image.id && edge.targetHandle === "storyboard");
+  const board = nodes.find((item) => item.id === resultEdges[0]?.source);
+  if (resultEdges.length !== 1 || resultEdges[0].sourceHandle !== "result"
+    || board?.data.type !== "storyboard2/storyboard-sheet" || !isRecord(board.data.params)
+    || board.data.params.stage !== "first") throw new Error("The first storyboard is no longer connected to its generator.");
+  const scriptEdges = edges.filter((edge) => edge.target === board.id && edge.targetHandle === "script");
+  const script = nodes.find((item) => item.id === scriptEdges[0]?.source);
+  if (scriptEdges.length !== 1 || scriptEdges[0].sourceHandle !== "script"
+    || script?.data.type !== "storyboard2/script" || !isRecord(script.data.params)
+    || typeof script.data.params.script !== "string" || !script.data.params.script.trim()
+    || image.data.params.sourceScript !== script.data.params.script) {
+    throw new Error("The script changed. Generate a new first storyboard before continuing.");
+  }
+  const asset = parseHeroAsset(image.data.params.asset);
+  return { assetId: asset.assetId, nodeId: image.id, scriptId: script.id };
+}
+
+export function firstStoryboardReference(id: string, nodes: readonly GraphNode[], edges: readonly GraphEdge[]) {
+  const matches = edges.filter((edge) => edge.target === id && edge.targetHandle === "storyboard");
+  if (matches.length !== 1 || matches[0].sourceHandle !== "image") {
+    throw new Error("Connect one first storyboard image.");
+  }
+  return firstStoryboardImage(matches[0].source, nodes, edges);
 }
 
 export function storyboardSheetPlan(id: string, nodes: readonly GraphNode[], edges: readonly GraphEdge[]) {
@@ -24,8 +53,14 @@ export function storyboardSheetPlan(id: string, nodes: readonly GraphNode[], edg
   if (style !== "bw-sketch" && style !== "colour") throw new Error("Choose black and white or colour.");
   const model = SHEET_MODELS.find((item) => item.id === settings.model);
   if (!model) throw new Error("Choose a supported storyboard image model.");
+  const stage = settings.stage === "first" ? "first" : settings.stage === "updated" ? "updated" : "legacy";
   const references: { kind: string; name: string; assetId: string; nodeId: string }[] = [];
-  for (const handle of ["reference1", "reference2", "reference3"]) {
+  if (stage === "updated") {
+    const first = firstStoryboardReference(id, nodes, edges);
+    if (first.scriptId !== scriptNode.id) throw new Error("The first storyboard must belong to the connected script.");
+    references.push({ kind: "storyboard", name: "first storyboard", assetId: first.assetId, nodeId: first.nodeId });
+  }
+  for (const handle of stage === "first" ? [] : ["reference1", "reference2", "reference3"]) {
     const matches = edges.filter((edge) => edge.target === id && edge.targetHandle === handle);
     if (matches.length > 1) throw new Error("Connect only one image to each reference input.");
     if (!matches.length) continue;
@@ -49,6 +84,13 @@ export function storyboardSheetPlan(id: string, nodes: readonly GraphNode[], edg
       heroId = sheetSource.heroNodeId;
       assetId = sheet.assetId;
       kind = location ? "location" : "character";
+    } else if (source.data.type === "storyboard2/hero") {
+      const heroSource = connectedCharacterHeroSource(source.id, nodes, edges);
+      if (heroSource.asset.layout !== "character-sheet") throw new Error("Connect an approved multi-view character sheet, not a single-view hero image.");
+      character = heroSource.character;
+      heroId = heroSource.heroNodeId;
+      assetId = heroSource.asset.assetId;
+      kind = "character";
     } else if (source.data.type === "storyboard2/location-hero") {
       character = connectedLocationHeroes(source.id, nodes, edges).find((item) => item.id === params.characterId);
       if (!character || !params.approvedHero) throw new Error("Approve the connected location image first.");
@@ -68,15 +110,21 @@ export function storyboardSheetPlan(id: string, nodes: readonly GraphNode[], edg
     if (references.some((item) => item.nodeId === source.id)) throw new Error("Connect each reference only once.");
     references.push({ kind, name: character.name, assetId, nodeId: source.id });
   }
-  if (!references.some((item) => item.kind === "character") || !references.some((item) => item.kind === "location")) {
+  if (stage === "legacy" && (!references.some((item) => item.kind === "character") || !references.some((item) => item.kind === "location"))) {
     throw new Error("Connect at least one approved character sheet and one approved location image or sheet.");
+  }
+  if (stage === "updated" && references.length === 1) throw new Error("Connect at least one approved character or location image.");
+  if (references.length > 3 && !["gemini-3.1-flash-image", "fal-ai/nano-banana-2"].includes(model.id)) {
+    throw new Error("Four reference images require Nano Banana 2 via Gemini API or fal.");
   }
   const prompt = [
     "Create one flattened storyboard sheet as a single image, not separate files.",
     "Illustrate the script as a coherent sequence of cinematic panels in reading order. Show the key story beats, actions and settings with clear compositions. Keep panels visually distinct and avoid empty panels.",
     style === "bw-sketch" ? "Use a black and white pencil and ink storyboard sketch with no colour." : "Use a coloured storyboard illustration.",
-    `Reference images in order: ${references.map((item, index) => `${index + 1}: approved ${item.kind} design for ${item.name}`).join("; ")}. Keep these designs consistent across the panels.`,
+    references.length ? `Reference images in order: ${references.map((item, index) => item.kind === "storyboard"
+      ? `${index + 1}: first storyboard, use its story sequence and composition as a starting point`
+      : `${index + 1}: approved ${item.kind} design for ${item.name}`).join("; ")}. Keep these designs consistent across the panels.` : "",
     `Script:\n${script}`,
-  ].join("\n\n");
-  return { model, references, prompt, signature: JSON.stringify({ model: model.id, prompt, references }) };
+  ].filter(Boolean).join("\n\n");
+  return { model, references, prompt, stage, script, signature: JSON.stringify({ stage, model: model.id, prompt, references }) };
 }
