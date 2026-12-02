@@ -56,8 +56,32 @@ export default function StoryboardScriptNode({
     && getNode(edge.target)?.data.type === "storyboard2/character-review");
   const existingBreakdown = edges.find((edge) => edge.source === id && edge.sourceHandle === "script"
     && edge.targetHandle === "script" && getNode(edge.target)?.data.type === "storyboard2/shot-breakdown");
+  const existingStoryboard = edges.find((edge) => edge.source === id && edge.sourceHandle === "script"
+    && edge.targetHandle === "script" && getNode(edge.target)?.data.type === "storyboard2/storyboard-sheet");
   const existingLocationReview = edges.find((edge) => edge.source === id && edge.sourceHandle === "locations"
     && getNode(edge.target)?.data.type === "storyboard2/location-review");
+  const openStoryboard = () => {
+    try {
+      if (!script.trim()) throw new Error("Upload or paste a script first.");
+      if (existingStoryboard) {
+        void fitView({ nodes: [{ id: existingStoryboard.target }], padding: 0.2, duration: 300 });
+        return;
+      }
+      const source = getNode(id);
+      if (!source) throw new Error("Script node not found.");
+      const position = availableStoryboardPosition(getNodes(), {
+        x: source.position.x + (source.measured?.width ?? source.width ?? 360) + 140, y: source.position.y,
+      });
+      const node = createWorkflowNodes("storyboard2/storyboard-sheet", registry, position).nodes[0];
+      if (!node) throw new Error("Could not create the storyboard node.");
+      addNodes(node);
+      addEdges({ id: `${id}-${node.id}-script`, source: id, sourceHandle: "script", target: node.id, targetHandle: "script" });
+      setError("");
+      window.requestAnimationFrame(() => { void fitView({ nodes: [{ id: node.id }], padding: 0.2, duration: 300 }); });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not create the storyboard node.");
+    }
+  };
   const openBreakdown = () => {
     try {
       if (!script.trim()) throw new Error("Upload or paste a script first.");
@@ -196,7 +220,11 @@ export default function StoryboardScriptNode({
       <div className="ff-node-hint">Sends the script to Atlas Cloud or Google Gemini and may incur charges.</div>
       {script.trim() && <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running || reading}
-          onClick={openBreakdown}>{existingBreakdown ? "Open shot breakdown" : "Add shot breakdown"}</button>
+          onClick={openStoryboard}>{existingStoryboard ? "Open storyboard" : "Add storyboard"}</button>
+      </div>}
+      {script.trim() && <div className="ff-param">
+        <button type="button" className="ff-node-run nodrag" disabled={running || reading}
+          onClick={openBreakdown}>{existingBreakdown ? "Open shot breakdown (optional)" : "Add shot breakdown (optional)"}</button>
       </div>}
       {typeof params.provider === "string" && params.provider && <div className="ff-node-hint">{params.provider}</div>}
       {analysis && !analysisError && (

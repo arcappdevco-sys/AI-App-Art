@@ -18,6 +18,7 @@ import { approvedSheetOutput } from "./storyboard2-sheet";
 import { savedShotBreakdown } from "./storyboard2-shot-breakdown";
 import { approvedLocationOutput, normalizeLocationAnalysis } from "./storyboard2-location-review";
 import { approvedLocationHeroOutput } from "./storyboard2-location-assets";
+import { DEFAULT_FRAME_SETTINGS } from "./storyboard2-frames";
 import {
   extractVfxFrame,
   VFX_EXTRACT_FRAME_NODE_TYPE,
@@ -71,6 +72,60 @@ const storyboardShotBreakdown: NodeDef = {
   outputs: { breakdown: "text" },
   params: [],
   execute: async ({ inputs, params }) => ({ breakdown: JSON.stringify(savedShotBreakdown(params, inputs.script)) }),
+};
+
+const storyboardFrames: NodeDef = {
+  type: "storyboard2/storyboard",
+  label: "Storyboard",
+  category: "Assistant",
+  inputs: { breakdown: "text" },
+  outputs: { shots: "text" },
+  params: [
+    { key: "style", label: "Frame style", kind: "text", default: DEFAULT_FRAME_SETTINGS.style },
+    { key: "customStyle", label: "Custom style", kind: "textarea", default: "" },
+    { key: "model", label: "Model", kind: "text", default: DEFAULT_FRAME_SETTINGS.model },
+    { key: "aspectRatio", label: "Aspect ratio", kind: "text", default: DEFAULT_FRAME_SETTINGS.aspectRatio },
+  ],
+  execute: async () => ({ shots: "storyboard" }),
+};
+
+const storyboardShot: NodeDef = {
+  type: "storyboard2/shot",
+  label: "Storyboard shot",
+  category: "Assistant",
+  inputs: { storyboard: "text" },
+  outputs: {},
+  params: [{ key: "shotNumber", label: "Shot number", kind: "number", default: 0 }],
+  execute: async () => ({}),
+};
+
+const storyboardSheetBoard: NodeDef = {
+  type: "storyboard2/storyboard-sheet",
+  label: "Storyboard",
+  category: "Assistant",
+  inputs: { script: "text", reference1: "image", reference2: "image", reference3: "image" },
+  outputs: { result: "text" },
+  params: [
+    { key: "style", label: "Style", kind: "text", default: "bw-sketch" },
+    { key: "model", label: "Image model", kind: "text", default: DEFAULT_FRAME_SETTINGS.model },
+  ],
+  execute: async () => ({ result: "storyboard" }),
+};
+
+const storyboardSheetImage: NodeDef = {
+  type: "storyboard2/storyboard-image",
+  label: "Storyboard image",
+  category: "Assistant",
+  inputs: { storyboard: "text" },
+  outputs: { image: "image" },
+  params: [],
+  execute: async ({ params }) => {
+    if (typeof params.resolvedStoryboardImage !== "string"
+      || !/^data:image\/(?:jpeg|png|webp);base64,/i.test(params.resolvedStoryboardImage)) {
+      throw new Error("The storyboard image could not be loaded from project storage.");
+    }
+    return { image: params.resolvedStoryboardImage };
+  },
 };
 
 const storyboardCharacterReview: NodeDef = {
@@ -142,6 +197,7 @@ const storyboardLocationHero: NodeDef = {
 
 const storyboardLocationSheet: NodeDef = {
   ...storyboardSheet, type: "storyboard2/location-sheet", label: "Location reference sheet",
+  params: [...storyboardSheet.params, { key: "views", label: "Views", kind: "text", default: null }],
 };
 
 const storyboardLocationVideo: NodeDef = {
@@ -1290,7 +1346,7 @@ const flux3Video: NodeDef = {
 
 export const registry: Record<string, NodeDef> = Object.fromEntries(
   [
-    prompt, number, image, videoInput, storyboardScript, storyboardShotBreakdown, storyboardCharacterReview, storyboardLocationReview, storyboardHero, storyboardSheet, storyboardTurnaround, storyboardTurnaroundVideo, storyboardLocationHero, storyboardLocationSheet, storyboardLocationVideo, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
+    prompt, number, image, videoInput, storyboardScript, storyboardShotBreakdown, storyboardFrames, storyboardShot, storyboardSheetBoard, storyboardSheetImage, storyboardCharacterReview, storyboardLocationReview, storyboardHero, storyboardSheet, storyboardTurnaround, storyboardTurnaroundVideo, storyboardLocationHero, storyboardLocationSheet, storyboardLocationVideo, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
     seedanceVideo, klingVideo, veoVideo, googleOmniVideo, wanVideo, miniMaxVideo, flux3Image, flux3Video,
     vfxExtractFrame, vfxLightingReference, vfxVideoRefine, preview,
   ].map((d) => [d.type, d])

@@ -54,6 +54,24 @@ test("project workspace preserves separate Storyboard 2 workflows and last selec
   assert.deepEqual(restored, state);
 });
 
+test("project workspace preserves the separate Visualize diagram across a round trip", () => {
+  const state = {
+    version: 1, activeWorkflowId: "original", activeView: "visualize", workflows: [{ id: "original" }],
+    visualize: {
+      nodes: [
+        { id: "a", type: "visualize", position: { x: 10, y: 20 }, data: { label: "Script" } },
+        { id: "b", type: "visualize", position: { x: 30, y: 40 }, data: { label: "Storyboard" } },
+      ],
+      edges: [{ id: "e", source: "a", sourceHandle: "out-3", target: "b", targetHandle: "in" }],
+    },
+  };
+  const document = createProjectWorkspaceDocument(state, "project-1");
+  assert.deepEqual(normalizeProjectWorkspaceDocument(JSON.parse(JSON.stringify(document)), "project-1").state, state);
+  assert.throws(() => createProjectWorkspaceDocument({ ...state, visualize: {
+    ...state.visualize, edges: [{ ...state.visualize.edges[0], target: "missing" }],
+  } }, "project-1"), /invalid connection/);
+});
+
 function createDirectoryHandle(files = new Map()) {
   return {
     name: "Test Project",
@@ -711,6 +729,7 @@ test("exports and imports a portable project package with workspace and media", 
     activeWorkflowId: "workflow-1",
     activeView: "storyboard",
     workflows: [{ id: "workflow-1", name: "Storyboard", nodes: [], edges: [], storyboard: { scenes: [] } }],
+    visualize: { nodes: [{ id: "plan", type: "visualize", position: { x: 10, y: 20 }, data: { label: "Plan" } }], edges: [] },
   };
   await saveProjectWorkspaceState(source, projectManifest.id, workspace);
 

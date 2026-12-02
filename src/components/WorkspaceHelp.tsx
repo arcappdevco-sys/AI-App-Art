@@ -1,4 +1,4 @@
-type WorkspaceView = "storyboard" | "storyboard2" | "workflow" | "editor" | "compositor";
+type WorkspaceView = "storyboard" | "storyboard2" | "workflow" | "editor" | "compositor" | "visualize";
 
 type WorkspaceGuide = {
   title: string;
@@ -6,6 +6,14 @@ type WorkspaceGuide = {
 };
 
 const GUIDES: Record<WorkspaceView, WorkspaceGuide> = {
+  visualize: {
+    title: "Visualize",
+    steps: [
+      "Drag a blank node onto the canvas or click it to add one, then type a name.",
+      "Drag a bottom connector onto empty canvas to create a connected node, or connect it to an existing node's top connector.",
+      "Select a node or connection and press Delete to remove it. This canvas is for planning and does not run models.",
+    ],
+  },
   storyboard: {
     title: "Storyboard",
     steps: [

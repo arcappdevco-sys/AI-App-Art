@@ -115,12 +115,32 @@ export function buildLocationHeroPrompt(location: HeroCharacter, style: unknown)
   ].filter(Boolean).join(" ");
 }
 
-export function buildLocationSheetPrompt(location: HeroCharacter): string {
+export const LOCATION_SHEET_VIEWS = [
+  { id: "front", label: "Front", prompt: "front view" },
+  { id: "side", label: "Side", prompt: "side view" },
+  { id: "three-quarter", label: "3/4", prompt: "three-quarter view" },
+  { id: "back", label: "Back", prompt: "back view" },
+  { id: "interior", label: "Interior", prompt: "interior view" },
+] as const;
+const DEFAULT_LOCATION_SHEET_VIEWS = ["front", "side", "three-quarter", "back"];
+
+export function locationSheetViews(value: unknown): string[] {
+  if (value === undefined || value === null || value === "") return [...DEFAULT_LOCATION_SHEET_VIEWS];
+  if (!Array.isArray(value) || value.length < 2 || new Set(value).size !== value.length
+    || value.some((item) => !LOCATION_SHEET_VIEWS.some((view) => view.id === item))) {
+    throw new Error("Choose at least two supported reference sheet views.");
+  }
+  return LOCATION_SHEET_VIEWS.filter((view) => value.includes(view.id)).map((view) => view.id);
+}
+
+export function buildLocationSheetPrompt(location: HeroCharacter, viewsValue?: unknown): string {
+  const views = locationSheetViews(viewsValue).map((id) => LOCATION_SHEET_VIEWS.find((view) => view.id === id)!.prompt);
+  const list = `${views.slice(0, -1).join(", ")} and ${views[views.length - 1]}`;
   return [
-    `Create one location reference sheet showing the same place, ${location.name.trim()}, from several distinct camera angles.`,
+    `Create one location reference sheet showing the same place, ${location.name.trim()}, as exactly ${views.length} views in a single grid: ${list}.`,
     `Location description: ${location.visualDescription.trim()}.`,
-    "Use the supplied approved location image as the authoritative design. Keep architecture, layout, landmarks, materials, colors and visual style consistent across views.",
-    "Show useful wide views from different positions. No characters, text or labels.",
+    "Use the supplied approved location image as the authoritative design and treat its main view as the front. Show the place from the requested positions only. Keep architecture, layout, landmarks, materials, colors and visual style consistent across all views.",
+    "Use the same camera height, distance and lighting in every exterior view. No characters and no text or labels inside the images.",
   ].join(" ");
 }
 

@@ -1804,6 +1804,51 @@ body {
   display: none !important;
 }
 
+.ff-visualize-node {
+  position: relative;
+  width: 250px;
+  box-sizing: border-box;
+  padding: 18px 16px 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--node);
+  box-shadow: 0 10px 28px #0003;
+}
+
+.ff-visualize-node label {
+  display: grid;
+  gap: 7px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ff-visualize-node input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px;
+  color: var(--text);
+  background: var(--surface-deep);
+  border: 1px solid var(--line-control);
+  border-radius: 5px;
+}
+
+.ff-visualize-node-hint, .ff-visualize-status {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.ff-visualize-node-hint { margin-top: 12px; }
+.ff-visualize-status { margin: 12px; overflow-wrap: anywhere; }
+.ff-visualize-node .react-flow__handle {
+  width: 16px;
+  height: 16px;
+  background: var(--accent);
+  border: 1px solid var(--node);
+}
+.ff-visualize-node .react-flow__handle-top { top: -8px; }
+.ff-visualize-node .react-flow__handle-bottom { bottom: -8px; }
+.ff-visualize-workspace .react-flow__node.selected .ff-visualize-node { border-color: var(--accent); }
+
 .comp-layout {
   grid-column: 1 / -1;
   display: grid;

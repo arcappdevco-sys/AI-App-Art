@@ -6,7 +6,7 @@ import { HeroPreview } from "@/components/StoryboardHeroNode";
 import { HERO_RATIOS, heroCharacterSnapshot } from "@/lib/storyboard2-hero";
 import { connectedSheetSource, parseSheetAsset, SHEET_MODELS, type SheetAsset } from "@/lib/storyboard2-sheet";
 import { availableStoryboardPosition, createWorkflowNodes } from "@/lib/workflow-node-factory";
-import { connectedLocationSheetSource } from "@/lib/storyboard2-location-assets";
+import { connectedLocationSheetSource, LOCATION_SHEET_VIEWS, locationSheetViews } from "@/lib/storyboard2-location-assets";
 import { registry } from "@/lib/registry";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -34,6 +34,8 @@ export default function StoryboardReferenceSheetNode({
   const upstream = useNodesData([heroEdge?.source ?? "", reviewEdge?.source ?? "", scriptEdge?.source ?? ""]);
   const [error, setError] = useState("");
   const [loadedCandidate, setLoadedCandidate] = useState("");
+  let selectedViews: string[] = [];
+  try { selectedViews = locationSheetViews(params.views); } catch { selectedViews = locationSheetViews(undefined); }
   let source: ReturnType<typeof connectedSheetSource> | null = null;
   let sourceError = "";
   try {
@@ -149,6 +151,18 @@ export default function StoryboardReferenceSheetNode({
           {HERO_RATIOS.map((item) => <option key={item} value={item}>{item}</option>)}
         </select>
       </label>
+      {locationMode && <div className="ff-param">
+        <span>Views to include (2 or more)</span>
+        {LOCATION_SHEET_VIEWS.map((view) => <label key={view.id}>
+          <input type="checkbox" className="nodrag" disabled={running} checked={selectedViews.includes(view.id)}
+            onChange={(event) => {
+              const next = LOCATION_SHEET_VIEWS.filter((item) => item.id === view.id ? event.target.checked : selectedViews.includes(item.id))
+                .map((item) => item.id);
+              if (next.length < 2) { setError("Keep at least two views selected."); return; }
+              updateParams({ views: next });
+            }} /> {view.label}
+        </label>)}
+      </div>}
       <div className="ff-param">
         <button type="button" className="ff-node-run nodrag" disabled={running || !source}
           onClick={() => { void generate(id); }}>{running ? "Working…" : "Generate reference sheet"}</button>

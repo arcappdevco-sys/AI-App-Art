@@ -161,7 +161,7 @@ export default function StoryboardShotBreakdownNode({ id, params, outputs, runni
       </div>}
       {(error || (log && log !== "cached" && status !== "running")) && <div className="ff-node-warning" role="alert">{error || log}</div>}
       {log && status === "running" && <div className="ff-node-hint" role="status">{log}</div>}
-      <div className="ff-node-hint">Output: shot breakdown (JSON). Image generation is not connected yet.</div>
+      <div className="ff-node-hint">Output: shot breakdown (JSON). This is optional for the single-image storyboard.</div>
       <Handle type="source" position={Position.Bottom} id="breakdown" />
     </div>
   );

@@ -34,6 +34,9 @@ import StoryboardShotBreakdownNode from "@/components/StoryboardShotBreakdownNod
 import StoryboardCharacterReviewNode from "@/components/StoryboardCharacterReviewNode";
 import StoryboardLocationReviewNode from "@/components/StoryboardLocationReviewNode";
 import StoryboardHeroNode from "@/components/StoryboardHeroNode";
+import StoryboardFramesNode from "@/components/StoryboardFramesNode";
+import StoryboardShotNode from "@/components/StoryboardShotNode";
+import { StoryboardSheetNode, StoryboardSheetImageNode } from "@/components/StoryboardSheetNode";
 import StoryboardReferenceSheetNode from "@/components/StoryboardReferenceSheetNode";
 import StoryboardTurnaroundVideoNode from "@/components/StoryboardTurnaroundVideoNode";
 import { WorkflowPortContext, verticalPortOffset } from "@/components/WorkflowPortContext";
@@ -48,6 +51,9 @@ export const WorkflowRunContext = createContext<{
   analyzeStoryboardScript: (nodeId: string, locationsOnly?: boolean) => void;
   generateStoryboard2Shots: (nodeId: string) => Promise<void>;
   generateStoryboard2Hero: (nodeId: string) => Promise<void>;
+  generateStoryboard2Shot: (nodeId: string) => Promise<void>;
+  generateStoryboard2AllShots: (nodeId: string) => Promise<void>;
+  generateStoryboard2SheetBoard: (nodeId: string) => Promise<void>;
   generateStoryboard2Sheet: (nodeId: string) => Promise<void>;
   generateStoryboard2TurnaroundVideo: (nodeId: string) => Promise<void>;
   loadStoryboard2Hero: (assetId: string) => Promise<File>;
@@ -384,6 +390,24 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
     return <StoryboardShotBreakdownNode id={id} params={d.params} outputs={d.outputs} running={runControl.isRunning}
       status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
       generate={runControl.generateStoryboard2Shots} />;
+  }
+  if (d.type === "storyboard2/storyboard" && runControl) {
+    return <StoryboardFramesNode id={id} params={d.params} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
+      generateAll={runControl.generateStoryboard2AllShots} />;
+  }
+  if (d.type === "storyboard2/shot" && runControl) {
+    return <StoryboardShotNode id={id} params={d.params} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
+      generate={runControl.generateStoryboard2Shot} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
+  }
+  if (d.type === "storyboard2/storyboard-sheet" && runControl) {
+    return <StoryboardSheetNode id={id} params={d.params} running={runControl.isRunning}
+      status={typeof d.status === "string" ? d.status : ""} log={typeof d.log === "string" ? d.log : ""}
+      generate={runControl.generateStoryboard2SheetBoard} />;
+  }
+  if (d.type === "storyboard2/storyboard-image" && runControl) {
+    return <StoryboardSheetImageNode params={d.params} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey} />;
   }
   if (["storyboard2/hero", "storyboard2/location-hero"].includes(d.type) && runControl) {
     return <StoryboardHeroNode id={id} params={d.params} running={runControl.isRunning}

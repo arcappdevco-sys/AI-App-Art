@@ -293,7 +293,9 @@ test("location image, sheet and video use approved matching references", async (
   ];
   const [location] = connectedLocationHeroes("hero", nodes, edges);
   assert.match(buildLocationHeroPrompt(location, "watercolor"), /location LAB.*stone walls.*watercolor/i);
-  assert.match(buildLocationSheetPrompt(location), /same place.*different positions/i);
+  assert.match(buildLocationSheetPrompt(location), /same place.*front view, side view, three-quarter view and back view/i);
+  assert.match(buildLocationSheetPrompt(location, ["front", "interior"]), /exactly 2 views.*front view and interior view/i);
+  assert.throws(() => buildLocationSheetPrompt(location, ["front"]), /at least two/);
   const snapshot = heroCharacterSnapshot(location);
   const hero = { assetId: "location-image", characterSnapshot: snapshot, model: "gemini-2.5-flash-image", createdAt: 1 };
   const sheet = { assetId: "location-sheet", heroAssetId: hero.assetId, characterSnapshot: snapshot,
