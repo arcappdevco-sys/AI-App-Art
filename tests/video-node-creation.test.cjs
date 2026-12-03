@@ -73,12 +73,14 @@ test("commercial presets create editable main images and correctly linked option
     assert.equal(graph.nodes.length, 2);
     assert.equal(graph.nodes[0].data.type, `commercial/${kind}`);
     assert.equal(graph.nodes[1].data.params.kind, kind);
+    assert.deepEqual(graph.nodes.map((node) => node.position), [{ x: 10, y: 20 }, { x: 460, y: 20 }]);
     assert.deepEqual([graph.edges[0].source, graph.edges[0].sourceHandle, graph.edges[0].target, graph.edges[0].targetHandle],
       [graph.nodes[0].id, "image", graph.nodes[1].id, "hero"]);
   }
-  const product = createCommercialPresetWorkflow("product", registry, { x: 0, y: 0 });
+  const product = createCommercialPresetWorkflow("product", registry, { x: 30, y: 40 });
   assert.equal(product.nodes.length, 1);
   assert.equal(product.nodes[0].data.type, "commercial/product");
+  assert.deepEqual(product.nodes[0].position, { x: 30, y: 40 });
   assert.equal(product.edges.length, 0);
 });
 

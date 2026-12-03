@@ -11,6 +11,8 @@ import { MINIMAX_DEFAULTS, MINIMAX_NODE_TYPE } from "./minimax";
 import { FLUX3_DEFAULTS, FLUX3_NODE_TYPE, normalizeFlux3Params } from "./flux3";
 import { FLUX3_VIDEO_DEFAULTS, FLUX3_VIDEO_NODE_TYPE } from "./flux3-video";
 import { executeWorkflowAtlas } from "./workflow-atlas";
+import { ATLAS_AUDIO_NODE_TYPES, type AtlasAudioKind } from "./atlas-audio";
+import { executeAtlasAudio } from "./atlas-audio-client";
 import { uploadFalImageReferences } from "./fal-image-upload";
 import { normalizeStoryboardCharacterAnalysis } from "./storyboard-character-analysis";
 import { approvedCharacterOutput } from "./storyboard2-character-review";
@@ -1356,10 +1358,35 @@ const flux3Video: NodeDef = {
   execute: (ctx) => executeWorkflowAtlas("flux-video", ctx),
 };
 
+function audioNode(kind: AtlasAudioKind, label: string): NodeDef {
+  return {
+    type: ATLAS_AUDIO_NODE_TYPES[kind], label, category: "Audio",
+    inputs: { prompt: "text" },
+    outputs: kind === "music" ? { audio: "audio", audio_2: "audio" } : { audio: "audio" },
+    params: [
+      { key: "prompt", label: kind === "voice" ? "Voice direction and text" : "Prompt", kind: "textarea", default: "" },
+      ...(kind === "effects" ? [
+        { key: "duration", label: "Duration (1–30 seconds)", kind: "number" as const, default: 5 },
+        { key: "loop", label: "Seamless loop", kind: "toggle" as const, default: false },
+      ] : []),
+      ...(kind === "music" ? [
+        { key: "instrumental", label: "Instrumental", kind: "toggle" as const, default: false },
+        { key: "custom", label: "Custom lyrics / style", kind: "toggle" as const, default: false,
+          helperText: "In custom mode the prompt is lyrics, not a description." },
+        { key: "style", label: "Style", kind: "text" as const, default: "", visibleWhen: { param: "custom", value: true } },
+        { key: "title", label: "Song title", kind: "text" as const, default: "", visibleWhen: { param: "custom", value: true } },
+        { key: "duration", label: "Target duration (10–360 seconds)", kind: "number" as const, default: 120, visibleWhen: { param: "custom", value: true } },
+      ] : []),
+    ],
+    execute: (ctx) => executeAtlasAudio(kind, ctx),
+  };
+}
+
 export const registry: Record<string, NodeDef> = Object.fromEntries(
   [
     prompt, number, image, videoInput, storyboardScript, storyboardShotBreakdown, storyboardFrames, storyboardShot, storyboardSheetBoard, storyboardSheetImage, storyboardPanelSplitter, storyboardCharacterReview, storyboardLocationReview, storyboardHero, storyboardSheet, storyboardTurnaround, storyboardTurnaroundVideo, storyboardLocationHero, storyboardLocationSheet, storyboardLocationVideo, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
     seedanceVideo, klingVideo, veoVideo, googleOmniVideo, wanVideo, miniMaxVideo, flux3Image, flux3Video,
     vfxExtractFrame, vfxLightingReference, vfxVideoRefine, preview, ...commercialDefinitions,
+    audioNode("effects", "Sound effects · Atlas"), audioNode("music", "Music · Atlas"), audioNode("voice", "Voice and narration · Atlas"),
   ].map((d) => [d.type, d])
 );

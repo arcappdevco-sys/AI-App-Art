@@ -4,6 +4,7 @@ import { validateMiniMaxRequestBody, validateMiniMaxUpload } from "@/lib/minimax
 import { FLUX3_MIN_SIDE_PX, FLUX3_SUBMIT_PATH, validateFlux3RequestBody, validateFlux3Upload } from "@/lib/flux3";
 import { FLUX3_VIDEO_SUBMIT_PATH, validateFlux3VideoRequestBody, validateFlux3VideoUpload } from "@/lib/flux3-video";
 import { findAtlasUploadUrl } from "@/lib/atlas-upload";
+import { validateAtlasAudioRequest } from "@/lib/atlas-audio";
 const ATLAS_API = "https://api.atlascloud.ai/api/v1/model";
 const PREDICTION_ID = /^[a-zA-Z0-9_-]{1,200}$/;
 const DOCUMENT_MAX_BYTES = 100 * 1024 * 1024;
@@ -328,6 +329,49 @@ async function generateFlux3(body: unknown, request: Request, apiKey: string) {
   });
 }
 
+async function generateAudio(body: Record<string, unknown>, request: Request, apiKey: string) {
+  if (Object.keys(body).some((key) => key !== "action" && key !== "body")) {
+    return NextResponse.json({ error: "Audio requests must contain only an action and body." }, { status: 400 });
+  }
+  const errors = validateAtlasAudioRequest(body.body);
+  if (errors.length) return NextResponse.json({ error: errors.join(" ") }, { status: 400 });
+  let response: Response;
+  try {
+    response = await fetch(`${ATLAS_API}/generateAudio`, {
+      method: "POST",
+      headers: { Authorization: atlasAuthorization(apiKey), "Content-Type": "application/json" },
+      body: JSON.stringify(body.body),
+      signal: request.signal,
+    });
+  } catch {
+    return NextResponse.json({ error: "The Atlas submission result could not be confirmed. The job may still be billed; do not retry automatically." }, { status: 502 });
+  }
+  let payload: unknown;
+  try {
+    payload = await atlasJson(response);
+  } catch {
+    return NextResponse.json({ error: "Atlas returned an invalid response. The job may still be billed; do not retry automatically." }, { status: 502 });
+  }
+  if (!response.ok) {
+    const message = response.status === 401 || response.status === 403
+      ? "Atlas rejected the API key."
+      : atlasMessage(payload, `Atlas audio request failed (${response.status}).`, apiKey);
+    return NextResponse.json({
+      error: response.status >= 500
+        ? `${message} The submission result may be uncertain and the job may still be billed; do not retry automatically.`
+        : message,
+    }, { status: response.status });
+  }
+  const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+  if (!data || typeof data.id !== "string" || !PREDICTION_ID.test(data.id)) {
+    return NextResponse.json({ error: "Atlas did not return a valid prediction ID. The job may still be billed; do not retry automatically." }, { status: 502 });
+  }
+  return NextResponse.json({
+    predictionId: data.id,
+    status: typeof data.status === "string" ? data.status : "created",
+  });
+}
+
 async function uploadFlux3VideoMedia(form: FormData, apiKey: string, signal: AbortSignal) {
   const keys = [...form.keys()];
   if (keys.some((key) => key !== "action" && key !== "file")
@@ -529,6 +573,9 @@ export async function POST(request: Request) {
   }
   if (isRecord(body) && body.action === "flux3_generate") {
     return generateFlux3(body, request, apiKey);
+  }
+  if (isRecord(body) && body.action === "audio_generate") {
+    return generateAudio(body, request, apiKey);
   }
   if (isRecord(body) && body.action === "flux3_video_generate") {
     return generateFlux3Video(body, request, apiKey);

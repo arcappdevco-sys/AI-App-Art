@@ -1,5 +1,5 @@
 "use client";
-import { createContext, Fragment, useContext, useState, useSyncExternalStore } from "react";
+import { createContext, Fragment, useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { Handle, NodeResizeControl, Position, useEdges, useNodesData, useReactFlow, type NodeProps } from "@xyflow/react";
 import { registry, PORT_COLORS } from "@/lib/registry";
 import {
@@ -43,6 +43,7 @@ import StoryboardTurnaroundVideoNode from "@/components/StoryboardTurnaroundVide
 import { WorkflowPortContext, verticalPortOffset } from "@/components/WorkflowPortContext";
 import CommercialNode from "@/components/CommercialNode";
 import { isCommercialType } from "@/lib/commercial";
+import { workflowAudioAssetId } from "@/lib/atlas-audio";
 
 export const WorkflowRunContext = createContext<{
   runNode: (nodeId: string) => void;
@@ -65,6 +66,10 @@ export const WorkflowRunContext = createContext<{
   loadStoryboard2Video: (assetId: string) => Promise<File>;
   saveCommercialReference: (file: File) => Promise<string>;
   generateCommercialImage: (nodeId: string) => Promise<void>;
+  resumeAudio: (nodeId: string) => Promise<void>;
+  clearAudioWarning: (nodeId: string) => void;
+  workflowId: string;
+  mediaEpoch: number;
   projectKey: string;
   workflowKey: string;
   vertical: boolean;
@@ -305,12 +310,46 @@ function VideoPreview({ url, atlas }: { url: string; atlas: boolean }) {
   );
 }
 
-function Media({ value, type: declaredType, atlasVideo, previewLabel, characterSheetNodeId }: {
+function AudioPreview({ url, assetId, loadFile, epoch }: {
+  url: string;
+  assetId?: string;
+  loadFile?: (id: string) => Promise<File>;
+  epoch: number;
+}) {
+  const [src, setSrc] = useState(assetId ? "" : url);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!assetId || !loadFile) return;
+    let active = true;
+    let objectUrl = "";
+    void loadFile(assetId).then((file) => {
+      if (!file.type.startsWith("audio/")) throw new Error("Saved media is not an audio file.");
+      objectUrl = URL.createObjectURL(file);
+      if (active) { setSrc(objectUrl); setError(""); }
+      else URL.revokeObjectURL(objectUrl);
+    }).catch((caught: unknown) => {
+      if (active) setError(caught instanceof Error ? caught.message : "Could not load saved audio.");
+    });
+    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [assetId, loadFile, epoch]);
+  return <>
+    {src && <audio className="nodrag" src={src} controls preload="metadata" style={{ maxWidth: "100%" }} />}
+    {src && <div className="ff-media-actions"><a className="ff-download" href={src} download>Download</a></div>}
+    {error && <div className="ff-media-send-error" role="alert">Could not load saved audio: {error}. Use Check job / retry saving.{" "}
+      <a href={url} target="_blank" rel="noreferrer">Open original audio</a></div>}
+    {!src && !error && <div role="status">Loading saved audio…</div>}
+  </>;
+}
+
+function Media({ value, type: declaredType, atlasVideo, previewLabel, characterSheetNodeId, audioAssetId, loadAudioFile, mediaEpoch = 0 }: {
   value: unknown;
   type?: PortType;
   atlasVideo: boolean;
   previewLabel?: string;
   characterSheetNodeId?: string;
+  audioAssetId?: string;
+  loadAudioFile?: (id: string) => Promise<File>;
+  mediaEpoch?: number;
 }) {
   const [imageError, setImageError] = useState(false);
   if (typeof value !== "string" || !value) return null;
@@ -321,6 +360,8 @@ function Media({ value, type: declaredType, atlasVideo, previewLabel, characterS
     <>
       {type === "video" ? (
         <VideoPreview key={value} url={value} atlas={atlasVideo} />
+      ) : type === "audio" ? (
+        <AudioPreview key={`${value}:${audioAssetId ?? ""}:${mediaEpoch}`} url={value} assetId={audioAssetId} loadFile={loadAudioFile} epoch={mediaEpoch} />
       ) : (
         <>
           <img className="ff-media" src={value} alt="" onError={() => setImageError(true)} onLoad={() => setImageError(false)} />
@@ -328,8 +369,8 @@ function Media({ value, type: declaredType, atlasVideo, previewLabel, characterS
         </>
       )}
       <div className="ff-media-actions">
-        <a className="ff-download" href={value} target="_blank" rel="noreferrer">Download</a>
-        {previewLabel && <PreviewSendAction key={value} sourceUrl={value} nodeLabel={previewLabel} />}
+        {type !== "audio" && <a className="ff-download" href={value} target="_blank" rel="noreferrer">Download</a>}
+        {previewLabel && type !== "audio" && <PreviewSendAction key={value} sourceUrl={value} nodeLabel={previewLabel} />}
         {type === "image" && characterSheetNodeId && (
           <CharacterSheetSendAction key={value} nodeId={characterSheetNodeId} sourceUrl={value} />
         )}
@@ -2124,6 +2165,28 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
           </small>
         </label>
       )}
+      {def.category === "Audio" && (
+        <div className="ff-node-notice nodrag">
+          Atlas charges may apply. Stopping only stops waiting.
+          {d.params.prediction_id && (
+            <div>
+              <span>Atlas job: {String(d.params.prediction_id)}</span>{" "}
+              <button type="button" disabled={runControl?.isRunning}
+                onClick={() => void runControl?.resumeAudio(id)}>Check job / retry saving</button>
+            </div>
+          )}
+          {d.params.submission_uncertain && (
+            <div role="alert">
+              Submission could not be confirmed. Check Atlas before another generation.{" "}
+              <button type="button" disabled={runControl?.isRunning} onClick={() => {
+                if (window.confirm("Have you checked Atlas for the uncertain submission? Clearing this warning may allow another charged job.")) {
+                  runControl?.clearAudioWarning(id);
+                }
+              }}>Clear warning</button>
+            </div>
+          )}
+        </div>
+      )}
 
       {isPromptAssistant && (
         <div className="ff-prompt-assistant">
@@ -2218,6 +2281,20 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
           atlasVideo={atlasVideo}
           previewLabel={isPreviewNode ? d.title || def.label || "workflow" : undefined}
           characterSheetNodeId={isPreviewNode && name === "media" && d.characterSheetTarget ? id : undefined}
+          audioAssetId={(() => {
+            const sourceData = isPreviewNode ? previewSource?.data : d;
+            const sourceId = isPreviewNode ? previewEdge?.source : id;
+            const port = isPreviewNode ? previewEdge?.sourceHandle : name;
+            const params = sourceData?.params;
+            const predictionId = typeof params === "object" && params !== null && "prediction_id" in params
+              ? params.prediction_id : undefined;
+            if (!runControl || !sourceId || !port || !/^audio(?:_\d+)?$/.test(port)
+              || typeof predictionId !== "string" || !/^[a-zA-Z0-9_-]{1,200}$/.test(predictionId)
+              || registry[String(sourceData?.type)]?.category !== "Audio") return undefined;
+            return workflowAudioAssetId(runControl.workflowId, sourceId, port, predictionId);
+          })()}
+          loadAudioFile={runControl?.loadStoryboard2Video}
+          mediaEpoch={runControl?.mediaEpoch}
         />
       ))}
       {isPreviewNode && !Object.entries(displayedOutputs).some(([name, value]) =>

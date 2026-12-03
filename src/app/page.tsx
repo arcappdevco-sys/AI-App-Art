@@ -20,6 +20,10 @@ import { registry } from "@/lib/registry";
 import { storyboardConnectionCompatible } from "@/lib/storyboard-connection-compatibility";
 import { commercialPlan, commercialRequest, isCommercialType } from "@/lib/commercial";
 import { runGraph } from "@/lib/executor";
+import { ATLAS_AUDIO_NODE_TYPES, workflowAudioAssetId } from "@/lib/atlas-audio";
+import { pollAtlasAudio } from "@/lib/atlas-audio-client";
+import { saveGeneratedAudio } from "@/lib/generated-audio-storage";
+import { readWorkflowAudioJob, writeWorkflowAudioJob } from "@/lib/atlas-audio-job-storage";
 import {
   estimateNodeCost,
   getLowSettingsProfile,
@@ -933,6 +937,13 @@ export default function Page() {
         metadata: asset.metadata,
       }));
   }, [scopedMediaAssets]);
+  const audioAssets = useMemo<VideoAsset[]>(() => scopedMediaAssets
+    .filter((asset) => asset.mediaKind === "audio"
+      && (asset.id.startsWith("workflow-output:") || asset.id.startsWith("generated-audio:")))
+    .map((asset) => ({
+      id: asset.id, name: asset.name, src: "", mediaId: asset.id,
+      projectAssetId: asset.id, projectAssetRevision: asset.revision ?? 0, metadata: asset.metadata,
+    })), [scopedMediaAssets]);
   const storyboardVideoCandidates = useMemo(() => activeWorkflowId
     ? collectStoryboardVideoCandidates(activeWorkflowId, nodes, edges, registry)
     : [], [activeWorkflowId, edges, nodes]);
@@ -1180,6 +1191,14 @@ export default function Page() {
             lastSavedPayload.current = serialized;
           }
           if (!active) return;
+          library = { ...library, workflows: library.workflows.map((workflow) => ({
+            ...workflow,
+            nodes: workflow.nodes.map((node) => {
+              if (registry[String(node.data.type)]?.category !== "Audio" || !isRecord(node.data.params)) return node;
+              const savedJob = readWorkflowAudioJob(projectSession?.projectId ?? null, workflow.id, node.id);
+              return savedJob ? { ...node, data: { ...node.data, params: { ...node.data.params, ...savedJob } } } : node;
+            }),
+          })) };
           const current = library.workflows.find((workflow) => workflow.id === library.activeWorkflowId);
           if (!current) throw new Error("The active workflow could not be restored.");
           workflowsRef.current = library.workflows;
@@ -1485,8 +1504,8 @@ export default function Page() {
     }
   };
 
-  const addCommercialPreset = (kind: "product" | "character" | "location") => {
-    const position = availableStoryboardPosition(nodes, { x: 100, y: 100 });
+  const addCommercialPreset = (kind: "product" | "character" | "location", dropPosition?: { x: number; y: number }) => {
+    const position = dropPosition ?? availableStoryboardPosition(nodes, { x: 100, y: 100 });
     const preset = createCommercialPresetWorkflow(kind, registry, position);
     setNodes((current) => [...current, ...preset.nodes]);
     if (preset.edges.length) setEdges((current) => [...current, ...preset.edges]);
@@ -1570,7 +1589,11 @@ export default function Page() {
     }
     const position = flow.screenToFlowPosition(screenPosition);
     if (nodes.length === 0) setFitInitialCanvas(false);
+    const commercialPreset = type === "__commercial-product__" ? "product"
+      : type === "__commercial-character__" ? "character"
+        : type === "__commercial-location__" ? "location" : null;
     if (type === "__vfx-relight-workflow__") addVfxRelightWorkflow(position);
+    else if (commercialPreset) addCommercialPreset(commercialPreset, position);
     else addNode(type, videoModelTypes.some((videoType) => videoType === type), position);
   });
   const nodeDragProps = (type: string, label = registry[type].label) => ({
@@ -2106,6 +2129,8 @@ export default function Page() {
     const generationSession = projectSessionRef.current;
     const generationWorkflowId = activeWorkflowIdRef.current;
     const generationSaves = new Map<string, Promise<unknown>>();
+    const audioPredictions = new Map<string, string>();
+    const audioSaves = new Map<string, Promise<unknown>[]>();
     try {
       await runGraph(graph, {
         cache: cache.current,
@@ -2120,8 +2145,23 @@ export default function Page() {
           if (!node || ["storyboard2/hero", "storyboard2/reference-sheet", "storyboard2/turnaround", "storyboard2/location-hero", "storyboard2/location-sheet", "storyboard2/storyboard-image"].includes(node.type)) return;
           patch(id, { outputs });
           const definition = registry[node.type];
-          if (!generationSession || !definition || ["Input", "Output", "Assistant"].includes(definition.category)) return;
+          if (!definition || ["Input", "Output", "Assistant"].includes(definition.category)) return;
           const name = String(node.params.title || definition.label || "Generated media");
+          if (definition.category === "Audio") {
+            for (const [port, value] of Object.entries(outputs)) {
+              if (!/^audio(?:_\d+)?$/.test(port) || typeof value !== "string") continue;
+              const key = JSON.stringify(["audio", id, port, value]);
+              const predictionId = audioPredictions.get(id) || String(node.params.prediction_id ?? "");
+              const saving = Promise.resolve().then(() => saveGeneratedAudio(
+                workflowAudioAssetId(generationWorkflowId, id, port, predictionId), value, `${name} - ${predictionId} - ${port}`,
+                generationSession, () => (projectSessionRef.current?.sessionKey ?? null) === (generationSession?.sessionKey ?? null)));
+              generationSaves.set(key, saving);
+              audioSaves.set(id, [...(audioSaves.get(id) ?? []), saving]);
+              void saving.catch(() => {});
+            }
+            return;
+          }
+          if (!generationSession) return;
           const queue = (kind: "image" | "video", port: string, value: string) => {
             if (!workflowOutputMediaSource(kind, value)) return;
             const key = JSON.stringify([kind, id, port, value]);
@@ -2158,7 +2198,12 @@ export default function Page() {
             generationSaves.set(JSON.stringify(["response", id]), failed);
           }
         },
-        onParams: (id, params) => setNodes((current) => current.map((node) => {
+        onParams: (id, params) => {
+          if (registry[graph.nodes.find((node) => node.id === id)?.type ?? ""]?.category === "Audio") {
+            writeWorkflowAudioJob(generationSession?.projectId ?? null, generationWorkflowId, id, params);
+            if (typeof params.prediction_id === "string" && params.prediction_id) audioPredictions.set(id, params.prediction_id);
+          }
+          setNodes((current) => current.map((node) => {
           if (node.id !== id) return node;
           const currentParams = isRecord(node.data.params) ? node.data.params : {};
           return {
@@ -2169,7 +2214,8 @@ export default function Page() {
               ...(params.prediction_id ? { outputs: {} } : {}),
             },
           };
-        })),
+          }));
+        },
       });
     } catch (e: unknown) {
       alert(e instanceof Error ? e.message : String(e));
@@ -2177,8 +2223,19 @@ export default function Page() {
       const results = await Promise.allSettled(generationSaves.values());
       const failures = results.flatMap((result) => result.status === "rejected"
         ? [result.reason instanceof Error ? result.reason.message : String(result.reason)] : []);
+      for (const [nodeId, saves] of audioSaves) {
+        const saved = await Promise.allSettled(saves);
+        if (saved.some((result) => result.status === "rejected")) continue;
+        try {
+          writeWorkflowAudioJob(generationSession?.projectId ?? null, generationWorkflowId, nodeId, { last_status: "completed" });
+          setNodes((current) => current.map((node) => node.id === nodeId && isRecord(node.data.params)
+            ? { ...node, data: { ...node.data, params: { ...node.data.params, last_status: "completed" } } } : node));
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : String(error));
+        }
+      }
       if (failures.length) {
-        setGenerationSaveError(`Some generated media could not be saved to the project: ${failures.join(" ")} To retry available media, select All media in current workflow in the Project menu and click Copy into project.`);
+        setGenerationSaveError(`Some generated media could not be saved: ${failures.join(" ")} For audio, use Check job / retry saving on the node. For other media, use Copy into project.`);
       }
       if (generationSaves.size > 0) {
         setProjectSessionEpoch((current) => current + 1);
@@ -2204,6 +2261,69 @@ export default function Page() {
   };
   const run = () => { void executeGraph(undefined, runMode === "low"); };
   const runNode = (nodeId: string) => { void executeGraph([nodeId]); };
+  const onEditorAudioBusyChange = (busy: boolean) => {
+    runInProgress.current = busy;
+    setIsRunning(busy);
+  };
+  const clearAudioWarning = (nodeId: string) => {
+    try {
+      const patch = { submission_uncertain: false, last_status: "failed" };
+      writeWorkflowAudioJob(projectSessionRef.current?.projectId ?? null, activeWorkflowIdRef.current, nodeId, patch);
+      setNodes((current) => current.map((node) => node.id === nodeId && isRecord(node.data.params)
+        ? { ...node, data: { ...node.data, params: { ...node.data.params, ...patch } } } : node));
+    } catch (error) {
+      patch(nodeId, { status: "error", log: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const resumeAudio = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    const node = nodes.find((item) => item.id === nodeId);
+    if (!node || !isRecord(node.data.params) || registry[String(node.data.type)]?.category !== "Audio") return;
+    const id = node.data.params.prediction_id;
+    if (typeof id !== "string" || !id) return;
+    const session = projectSessionRef.current;
+    const workflowId = activeWorkflowIdRef.current;
+    const name = String(node.data.params.title || registry[String(node.data.type)].label);
+    runInProgress.current = true;
+    setIsRunning(true);
+    abort.current = new AbortController();
+    patch(nodeId, { status: "running", log: "Checking Atlas job…" });
+    try {
+      const urls = await pollAtlasAudio(id, {
+        signal: abort.current.signal,
+        onStatus: (status) => patch(nodeId, { status: "running", log: `Atlas status: ${status}` }),
+        onPrediction: (_id, status) => {
+          writeWorkflowAudioJob(session?.projectId ?? null, workflowId, nodeId, { last_status: status });
+          setNodes((current) => current.map((item) =>
+            item.id === nodeId && isRecord(item.data.params)
+              ? { ...item, data: { ...item.data, params: { ...item.data.params, last_status: status } } } : item));
+        },
+      });
+      const outputs = Object.fromEntries(urls.map((url, index) => [index ? `audio_${index + 1}` : "audio", url]));
+      writeWorkflowAudioJob(session?.projectId ?? null, workflowId, nodeId, { last_status: "saving", last_audio_urls: urls });
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, outputs, status: "done", log: "",
+          params: { ...item.data.params, last_status: "saving", last_audio_urls: urls } } } : item));
+      const saves = await Promise.allSettled(Object.entries(outputs).map(async ([port, url]) => {
+        const assetId = workflowAudioAssetId(workflowId, nodeId, port, id);
+        await saveGeneratedAudio(assetId, url, `${name} - ${id} - ${port}`, session,
+          () => (projectSessionRef.current?.sessionKey ?? null) === (session?.sessionKey ?? null));
+      }));
+      const failures = saves.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
+      if (failures.length) throw new Error(`Could not save all audio: ${failures.join(" ")}. Use Check job / retry saving.`);
+      writeWorkflowAudioJob(session?.projectId ?? null, workflowId, nodeId, { last_status: "completed" });
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, last_status: "completed" } } } : item));
+      setProjectSessionEpoch((current) => current + 1);
+      await refreshProjectMediaAssets();
+    } catch (error) {
+      patch(nodeId, { status: "error", log: error instanceof Error ? error.message : String(error) });
+    } finally {
+      abort.current = null;
+      runInProgress.current = false;
+      setIsRunning(false);
+    }
+  };
   const addCharacterReferenceToWorkflow = (characterId: string) => {
     const character = projectCharactersRef.current.find((candidate) => candidate.id === characterId);
     if (!character?.referenceImageApproved || !character.referenceImageMediaAssetId) {
@@ -4143,12 +4263,13 @@ export default function Page() {
         {activeView === "workflow" && workflowSection === "commercials" ? <>
           <div className="ff-library-heading"><span className="ff-overline">COMMERCIALS</span>
             <h1>Advertising presets</h1>
-            <p>Add editable nodes to the current workflow. Generate and approve images before using them.</p>
+            <p>Drag a preset onto the canvas, or click to add it. Generate and approve images before using them.</p>
           </div>
           <section className="ff-library-section">
             {(["product", "character", "location"] as const).map((kind) =>
               <button type="button" className="ff-node-card" key={kind} disabled={!storageReady || isRunning}
-                onClick={() => addCommercialPreset(kind)}>
+                onClick={() => addCommercialPreset(kind)}
+                {...nodeDragProps(`__commercial-${kind}__`, kind === "character" ? "Characters" : kind === "product" ? "Product" : "Location")}>
                 <span className="ff-card-copy"><strong>{kind === "character" ? "Characters" : kind === "product" ? "Product" : "Location"}</strong>
                   <span>{kind === "product" ? "Product photos and advertising shots" : "Main image and optional multi-view reference sheet"}</span>
                 </span><span className="ff-card-add" aria-hidden="true">+</span>
@@ -4233,6 +4354,22 @@ export default function Page() {
                 </button>
               );
             })}
+          </div>
+        </section>
+
+        <section className="ff-library-section">
+          <div className="ff-section-title"><span className="ff-section-icon" aria-hidden="true">♫</span><h2>Audio generation</h2></div>
+          <div className="ff-model-group">
+            <div className="ff-group-heading"><span className="ff-access">ATLAS CLOUD API</span></div>
+            {Object.values(ATLAS_AUDIO_NODE_TYPES).map((type) => (
+              <button className="ff-node-card" type="button" key={type}
+                onClick={() => addNode(type)} {...nodeDragProps(type)}>
+                <span className="ff-card-mark" aria-hidden="true">♫</span>
+                <span className="ff-card-copy"><strong>{registry[type].label}</strong>
+                  <span>{type === ATLAS_AUDIO_NODE_TYPES.music ? "Songs or instrumentals; two tracks" : type === ATLAS_AUDIO_NODE_TYPES.effects ? "Effects and ambience" : "Spoken audio from text"}</span>
+                </span><span className="ff-card-add" aria-hidden="true">+</span>
+              </button>
+            ))}
           </div>
         </section>
 
@@ -4331,6 +4468,10 @@ export default function Page() {
       <main className="ff-canvas" ref={groupCanvasRef}>
         <WorkflowRunContext.Provider value={{
           runNode,
+          resumeAudio,
+          clearAudioWarning,
+          workflowId: activeWorkflowId,
+          mediaEpoch: projectSessionEpoch,
           isRunning,
           lowSettingsNodeIds,
           openEditor: () => openWorkspace("editor"),
@@ -4475,6 +4616,9 @@ export default function Page() {
       <VideoEditor
         key={`video-editor:${projectSession?.sessionKey ?? "local"}`}
         assets={videoAssets}
+        audioAssets={audioAssets}
+        audioGenerationBusy={isRunning}
+        onAudioGenerationBusyChange={onEditorAudioBusyChange}
         onProjectMediaChange={refreshProjectMediaAssets}
         onProjectSessionChange={updateProjectSession}
         onRegisterSaveHandler={registerEditorSaveHandler}

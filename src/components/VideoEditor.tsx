@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type SetStateAction } from "react";
 import { registerEditorUploadBridge } from "@/lib/editor-upload-bridge";
+import AtlasAudioGenerator from "@/components/AtlasAudioGenerator";
 import { prepareEditorVideoSource } from "@/lib/editor-video-source";
 import { normalizeMediaAssetMetadata, type MediaAssetMetadata, type ProjectMediaAsset } from "@/lib/project-media";
 import {
@@ -53,6 +54,44 @@ export type VideoAsset = {
   projectAssetRevision?: number;
   metadata?: MediaAssetMetadata;
 };
+
+function SharedAudioAsset({ asset, session, onAdd, disabled }: {
+  asset: VideoAsset;
+  session: ProjectFolderSession | null;
+  onAdd: (asset: VideoAsset) => void;
+  disabled: boolean;
+}) {
+  const [src, setSrc] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    let objectUrl = "";
+    void (async () => {
+      if (!asset.projectAssetId) throw new Error("Audio asset has no saved media ID.");
+      const file = session
+        ? await readProjectMediaAssetFile(session.handle, session.projectId, asset.projectAssetId)
+        : await loadProjectMediaFile(asset.projectAssetId, asset.projectAssetRevision);
+      if (!file.type.startsWith("audio/")) throw new Error("Saved media is not an audio file.");
+      objectUrl = URL.createObjectURL(file);
+      if (active) setSrc(objectUrl);
+      else URL.revokeObjectURL(objectUrl);
+    })().catch((caught: unknown) => {
+      if (active) setError(caught instanceof Error ? caught.message : "Could not load audio.");
+    });
+    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [asset.projectAssetId, asset.projectAssetRevision, session]);
+  return (
+    <div className="ff-editor-asset-row">
+      <div>
+        <span>{asset.name}</span>
+        {src && <audio controls preload="metadata" src={src} />}
+        {error && <span role="alert">{error}</span>}
+        {!src && !error && <span role="status">Loading audio…</span>}
+        <button type="button" disabled={disabled || !src} onClick={() => onAdd(asset)}>+ Audio at playhead</button>
+      </div>
+    </div>
+  );
+}
 
 type TimelineClip = VideoAsset & {
   duration: number;
@@ -390,6 +429,7 @@ async function fetchMediaFile(src: string, name: string) {
 
 export default function VideoEditor({
   assets,
+  audioAssets,
   hidden = false,
   onProjectMediaChange,
   onProjectSessionChange,
@@ -397,8 +437,11 @@ export default function VideoEditor({
   projectSession = null,
   projectSessionReady = true,
   projectSessionEpoch = 0,
+  audioGenerationBusy = false,
+  onAudioGenerationBusyChange,
 }: {
   assets: VideoAsset[];
+  audioAssets: VideoAsset[];
   hidden?: boolean;
   onProjectMediaChange?: () => void;
   onProjectSessionChange?: (session: ProjectFolderSession) => void;
@@ -406,6 +449,8 @@ export default function VideoEditor({
   projectSession?: ProjectFolderSession | null;
   projectSessionReady?: boolean;
   projectSessionEpoch?: number;
+  audioGenerationBusy?: boolean;
+  onAudioGenerationBusyChange: (busy: boolean) => void;
 }) {
   const projectHandle = projectSession?.handle ?? null;
   const projectId = projectSession?.projectId ?? null;
@@ -1805,25 +1850,27 @@ export default function VideoEditor({
   };
 
   const addAudioAsset = async (asset: VideoAsset) => {
-    const file = asset.file;
-    if (!file || !file.type.startsWith("audio/")) {
-      setError(`"${asset.name}" is not available as a local audio file.`);
-      return;
-    }
     if (!activeSequence || totalDuration < 0.1) {
       setError("Add a video clip to the active sequence before placing audio.");
-      return;
-    }
-    if (file.size > 200 * 1024 * 1024) {
-      setError(`"${asset.name}" is too large to export. Audio clips must be 200 MB or smaller.`);
       return;
     }
     setError("");
     setLoadingAudioAssetId(asset.id);
     const probe = document.createElement("audio");
     probe.preload = "metadata";
+    let ownedUrl = "";
+    let retained = false;
     try {
-      await loadAudioMetadata(probe, asset.src);
+      const file = asset.file ?? (asset.projectAssetId
+        ? projectHandle && projectId
+          ? await readProjectMediaAssetFile(projectHandle, projectId, asset.projectAssetId)
+          : await loadProjectMediaFile(asset.projectAssetId, asset.projectAssetRevision)
+        : undefined);
+      if (!file || !file.type.startsWith("audio/")) throw new Error(`"${asset.name}" is not available as a local audio file.`);
+      if (file.size > 200 * 1024 * 1024) throw new Error(`"${asset.name}" is too large to export. Audio clips must be 200 MB or smaller.`);
+      if (!asset.file) ownedUrl = URL.createObjectURL(file);
+      const src = ownedUrl || asset.src;
+      await loadAudioMetadata(probe, src);
       const duration = probe.duration;
       if (!Number.isFinite(duration) || duration <= 0) {
         throw new Error(`"${asset.name}" does not have a supported duration.`);
@@ -1833,6 +1880,8 @@ export default function VideoEditor({
       if (trimEnd < 0.1) throw new Error("There is not enough room at the playhead for this audio clip.");
       const clip: TimelineAudioClip = {
         ...asset,
+        src,
+        file,
         id: `audio-${crypto.randomUUID()}`,
         duration,
         start,
@@ -1844,12 +1893,14 @@ export default function VideoEditor({
       setSequences((current) => current.map((sequence) => sequence.id === activeSequenceId
         ? { ...sequence, audioClips: [...sequence.audioClips, clip] }
         : sequence));
+      if (ownedUrl) { workflowClipUrls.current.add(ownedUrl); retained = true; }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : `Could not add "${asset.name}" to the audio track.`);
     } finally {
       setLoadingAudioAssetId("");
       probe.removeAttribute("src");
       probe.load();
+      if (ownedUrl && !retained) URL.revokeObjectURL(ownedUrl);
     }
   };
 
@@ -2748,6 +2799,8 @@ export default function VideoEditor({
   };
 
   const previewFlexibleHeight = Math.max(0, previewAvailableHeight - PREVIEW_FLEX_HEIGHT);
+  const generatedAudioIds = new Set(audioAssets.map((asset) => asset.projectAssetId));
+  const footageAssets = uploadedAssets.filter((asset) => !asset.projectAssetId || !generatedAudioIds.has(asset.projectAssetId));
   const currentPreviewHeight = PREVIEW_MIN_HEIGHT + previewRatio * previewFlexibleHeight;
   const outputDimensions = getVideoExportDimensions(exportResolution, exportOrientation);
   const previewMinValue = Math.round(PREVIEW_MIN_HEIGHT / previewAvailableHeight * 100);
@@ -2763,6 +2816,21 @@ export default function VideoEditor({
           <h1>Make a cut</h1>
           <p>Arrange video and audio, trim clips, adjust volume, then export H.264 MOV or MP4 files.</p>
         </div>
+
+        <AtlasAudioGenerator session={projectSession} ready={projectSessionReady && persistenceReady && !isExporting && !audioGenerationBusy}
+          onBusyChange={onAudioGenerationBusyChange}
+          onSaved={async () => {
+            if (projectSession) onProjectSessionChange?.(projectSession);
+            await onProjectMediaChange?.();
+          }} />
+
+        <section className="ff-editor-media">
+          <div className="ff-editor-section-heading"><h2>Generated audio</h2><span>{audioAssets.length}</span></div>
+          {audioAssets.length === 0 && <p className="ff-editor-empty">Generated sounds, music and voice appear here.</p>}
+          {audioAssets.map((asset) => <SharedAudioAsset key={`${asset.id}:${asset.projectAssetRevision ?? 0}:${projectSession?.sessionKey ?? "local"}`} asset={asset} session={projectSession}
+            disabled={isExporting || Boolean(loadingAudioAssetId) || isRestoringHistory}
+            onAdd={(item) => void addAudioAsset(item)} />)}
+        </section>
 
         <section className="ff-editor-media">
           <div className="ff-editor-section-heading">
@@ -2807,7 +2875,7 @@ export default function VideoEditor({
               }}
             />
           </div>
-          {uploadedAssets.map((asset) => (
+          {footageAssets.map((asset) => (
             <div className="ff-editor-asset-row" key={asset.id}>
               {asset.file?.type.startsWith("image/") ? (
                 <div className="ff-editor-still-asset">
@@ -2897,7 +2965,7 @@ export default function VideoEditor({
               </button>
             </div>
           ))}
-          {uploadedAssets.length === 0 && <p className="ff-editor-empty">Upload video, audio, or still-image files from this device.</p>}
+          {footageAssets.length === 0 && <p className="ff-editor-empty">Upload video, audio, or still-image files from this device.</p>}
         </section>
 
         <p className="ff-editor-sidebar-note">

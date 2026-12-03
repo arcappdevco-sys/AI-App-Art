@@ -26,7 +26,7 @@ export interface ExecCtx {
 export interface NodeDef {
   type: string;
   label: string;
-  category: "Input" | "fal" | "Google" | "OpenAI" | "Video" | "Output" | "Assistant";
+  category: "Input" | "fal" | "Google" | "OpenAI" | "Video" | "Audio" | "Output" | "Assistant";
   integration?: "pending";
   autoPrompt?: boolean;
   inputs: Record<string, PortType>;
