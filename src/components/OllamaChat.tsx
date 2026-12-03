@@ -64,7 +64,7 @@ export default function OllamaChat({
     candidate: string,
   ) => OllamaApplyResult;
   onEndPromptHelp: () => void;
-  onClearStoryboard: () => void;
+  onClearStoryboard?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [models, setModels] = useState<string[]>([]);
@@ -344,13 +344,13 @@ export default function OllamaChat({
 
   return (
     <>
-      <button type="button" className="ff-toolbar-button"
+      {onClearStoryboard && <button type="button" className="ff-toolbar-button"
         onClick={() => {
           if (!window.confirm("Clear the storyboard? This will remove all scenes, shots, characters, and the uploaded script. This cannot be undone.")) return;
           onClearStoryboard();
         }}>
-        Clear
-      </button>
+        Clear storyboard
+      </button>}
       <button type="button" className="ff-toolbar-button" aria-expanded={open} aria-controls="ollama-chat"
         onClick={() => { if (!open) void refreshModels(); setOpen(!open); }}>
         {mode === "prompt" ? "Prompt Assistant" : mode === "workflow" ? "Workflow Help" : "Chat"}

@@ -371,7 +371,7 @@ export default function Flux3NodeControls({ nodeId, nodeData, workflowRunning }:
           if (!outputs.length) throw new Error("Atlas completed the generation without returning an image URL.");
           setFlux3Params({ last_status: status, last_output_urls: outputs });
           if (getNode(nodeId)) updateNodeData(nodeId, { outputs: { image: outputs[0] } });
-          setFlux3State("Completed", "Download it if you want to keep it.", "done");
+          setFlux3State("Completed", "Open a project to save generated media automatically.", "done");
           return;
         }
         if (status === "failed") {
@@ -626,7 +626,7 @@ export default function Flux3NodeControls({ nodeId, nodeData, workflowRunning }:
             </div>
           ))}
           <small>
-            Download it if you want to keep it <span className="ff-flux3-unverified">retention unverified on Atlas</span>.
+            Open a project to save automatically; <span className="ff-flux3-unverified">retention unverified on Atlas</span>.
           </small>
         </div>
       )}

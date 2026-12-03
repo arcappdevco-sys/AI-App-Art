@@ -638,7 +638,7 @@ export default function WanNodeControls({ nodeId, nodeData, workflowRunning }: W
               status: "done",
             });
           }
-          setWanState("Completed", "Download it if you want to keep it (retention unverified on Atlas).", "done");
+          setWanState("Completed", "Open a project to save automatically (retention unverified on Atlas).", "done");
           return;
         }
         if (status === "failed") {

@@ -2,7 +2,7 @@
 
 import {
   useCallback, useEffect, useEffectEvent, useRef, useState,
-  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent,
+  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
   ReactFlow, Background, Controls, Handle, Position, addEdge, useEdgesState, useNodesState,
@@ -24,14 +24,17 @@ import {
   addMediaToProjectFolder,
   chooseProjectMediaFiles,
   loadProjectCompositorState,
+  readProjectMediaAssetFile,
   readOrCreateProjectManifest,
   saveProjectCompositorState,
   type ProjectFolderSession,
 } from "@/lib/project-folder-storage";
 import { loadProjectMediaFile, registerProjectMediaAsset } from "@/lib/project-media-storage";
 import type { ProjectCompositorState } from "@/lib/project-compositor";
-import { zoomCanvasAtPoint } from "@/lib/canvas-zoom";
+import { CANVAS_MAX_ZOOM, CANVAS_MIN_ZOOM } from "@/lib/canvas-zoom";
+import { useCanvasNodeWheelZoom } from "@/lib/use-canvas-node-wheel-zoom";
 import SmartMatteControls from "@/components/SmartMatteControls";
+import { ConnectionNodeMenu, useConnectionNodeMenu } from "@/components/ConnectionNodeMenu";
 import { applySmartMatte, collectSmartMatte, smartMatteSourceHash, submitSmartMatte, uploadSmartMatteSource, validateSmartMatteSource } from "@/lib/smart-matte";
 import {
   getVideoExportDimensions,
@@ -447,22 +450,9 @@ export default function Compositor({
   }, []);
   const drawing = useRef<Promise<void>>(Promise.resolve());
   const flowRef = useRef<ReactFlowInstance<CompNode, Edge> | null>(null);
-  const zoomCompositorOnNodeWheel = (event: ReactWheelEvent<HTMLElement>) => {
-    if (event.deltaY === 0 || !(event.target instanceof Element)) return;
-    if (!event.target.closest(".react-flow__node") || event.target.closest(".nowheel, input, textarea, select, [contenteditable='true']")) return;
-    const flow = flowRef.current;
-    if (!flow) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const bounds = event.currentTarget.getBoundingClientRect();
-    void flow.setViewport(zoomCanvasAtPoint(
-      flow.getViewport(),
-      { x: event.clientX - bounds.left, y: event.clientY - bounds.top },
-      event.deltaY,
-      0.5,
-      2,
-    ), { duration: 0 });
-  };
+  const graphRef = useRef<HTMLElement>(null);
+  const connectionMenu = useConnectionNodeMenu(`${projectSession?.sessionKey ?? "local"}:${hidden}`);
+  useCanvasNodeWheelZoom(graphRef, flowRef);
   const history = useRef(new CompositorHistory<HistorySnapshot>(HISTORY_LIMIT));
   const historyGroup = useRef<{ recorded: boolean; type: "text" | "pointer"; target: EventTarget } | null>(null);
   const restoringHistory = useRef(false);
@@ -698,6 +688,7 @@ export default function Compositor({
           || project.viewChannel === "blue" || project.viewChannel === "alpha" ? project.viewChannel : "rgb");
         setSelected(project.nodes.find((node) => node.selected)?.id ?? "");
       } else {
+        setEdges([]);
         setFiles({});
         setMediaMetadata({});
         setMediaReferences({});
@@ -828,7 +819,9 @@ export default function Compositor({
       const revision = asset?.revision ?? 0;
       if (mediaRef.current[id]?.projectAssetId === assetId
         && mediaRef.current[id]?.projectAssetRevision === revision) return;
-      const file = await loadProjectMediaFile(assetId, revision);
+      const file = projectHandle && projectId
+        ? await readProjectMediaAssetFile(projectHandle, projectId, assetId)
+        : await loadProjectMediaFile(assetId, revision);
       const loaded = await createMedia(file);
       if (!active) { URL.revokeObjectURL(loaded.url); return; }
       const previous = mediaRef.current[id];
@@ -850,7 +843,7 @@ export default function Compositor({
       if (active) setError(caught instanceof Error ? caught.message : String(caught));
     });
     return () => { active = false; };
-  }, [mediaReferences, sharedMediaAssets]);
+  }, [mediaReferences, projectHandle, projectId, sharedMediaAssets]);
   useEffect(() => () => {
     Object.values(mediaRef.current).forEach((item) => URL.revokeObjectURL(item.url));
     mediaRef.current = {};
@@ -939,7 +932,9 @@ export default function Compositor({
         if (mediaRef.current[id]?.projectAssetId !== assetId
           || mediaRef.current[id]?.projectAssetRevision !== revision) {
           loaded[id] = {
-            ...await createMedia(await loadProjectMediaFile(assetId, revision)),
+            ...await createMedia(projectHandle && projectId
+              ? await readProjectMediaAssetFile(projectHandle, projectId, assetId)
+              : await loadProjectMediaFile(assetId, revision)),
             projectAssetId: assetId,
             projectAssetRevision: revision,
           };
@@ -1162,6 +1157,48 @@ export default function Compositor({
       edge.target !== connection.target || edge.targetHandle !== connection.targetHandle)));
     invalidateTracksFrom(target.id); setError("");
   };
+  const pendingConnection = connectionMenu.menu;
+  const connectionNode = nodes.find((node) => node.id === pendingConnection?.nodeId);
+  const connectionChoices = pendingConnection && connectionNode
+    && !(pendingConnection.handleType === "target" && edges.some((edge) =>
+      edge.target === pendingConnection.nodeId && edge.targetHandle === pendingConnection.handleId))
+    ? COMPOSITOR_NODE_OPTIONS.filter((option) => option.label === labels[option.kind])
+      .filter((option) => option.kind !== "viewer" || !viewer)
+      .flatMap((option) => {
+        const sourceIsMotion = pendingConnection.handleType === "source"
+          ? connectionNode.data.kind === "tracker" : option.kind === "tracker";
+        const inputs = pendingConnection.handleType === "source"
+          ? COMPOSITOR_INPUTS[option.kind]
+          : option.kind === "viewer" ? [] : [pendingConnection.handleId];
+        return inputs.filter((input) => (input === "motion") === sourceIsMotion).map((input) => ({
+          key: `${option.kind}:${input}`, label: option.label,
+          detail: pendingConnection.handleType === "source" ? `Input: ${input}` : `Output: ${sourceIsMotion ? "motion" : "image"}`,
+          option, input,
+        }));
+      })
+    : [];
+  const addConnectedNode = (key: string) => {
+    const choice = connectionChoices.find((item) => item.key === key);
+    const menu = connectionMenu.menu;
+    const flow = flowRef.current;
+    if (!choice || !menu || !flow || !nodes.some((node) => node.id === menu.nodeId)) {
+      setError("The canvas or connector is no longer available.");
+      connectionMenu.closeMenu();
+      return;
+    }
+    const id = crypto.randomUUID();
+    const node = createCompositorNode(choice.option, id, flow.screenToFlowPosition({ x: menu.x, y: menu.y }));
+    const connection: Connection = menu.handleType === "source"
+      ? { source: menu.nodeId, sourceHandle: menu.handleId, target: id, targetHandle: choice.input }
+      : { source: id, sourceHandle: "output", target: menu.nodeId, targetHandle: menu.handleId };
+    recordHistory();
+    setNodes((current) => [...current.map((item) => ({ ...item, selected: false })), { ...node, selected: true }]);
+    setEdges((current) => addEdge(connection, current));
+    if (menu.handleType === "target") invalidateTracksFrom(menu.nodeId);
+    setSelected(id);
+    setError("");
+    connectionMenu.closeMenu();
+  };
   const chooseFile = async (file?: File) => {
     if (!file || !selectedNode) return;
     if (file.size > 200 * 1024 * 1024) { setError("Media files must be 200 MB or smaller."); return; }
@@ -1234,7 +1271,9 @@ export default function Compositor({
     if (!asset) { setError("The selected shared media asset is unavailable."); return; }
     setBusy(true);
     try {
-      const loaded = await createMedia(await loadProjectMediaFile(assetId, asset.revision ?? 0));
+      const loaded = await createMedia(projectHandle && projectId
+        ? await readProjectMediaAssetFile(projectHandle, projectId, assetId)
+        : await loadProjectMediaFile(assetId, asset.revision ?? 0));
       await drawing.current;
       recordHistory();
       const old = mediaRef.current[selectedNode.id];
@@ -2084,7 +2123,7 @@ export default function Compositor({
       >
         <span aria-hidden="true" />
       </div>
-      <section id="comp-graph" className="comp-graph" aria-label="Compositor node graph" style={{ pointerEvents: busy ? "none" : undefined }} onWheelCapture={zoomCompositorOnNodeWheel}>
+      <section id="comp-graph" ref={graphRef} className="comp-graph" aria-label="Compositor node graph" style={{ pointerEvents: busy ? "none" : undefined }}>
         {!hidden && <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} onInit={(instance) => { flowRef.current = instance; }} onNodesChange={(changes) => {
           if (changes.some((change) => change.type === "remove")) setTracks({});
           onNodesChange(changes);
@@ -2107,11 +2146,14 @@ export default function Compositor({
         }} onEdgesChange={(changes) => { if (changes.some((change) => change.type === "remove")) setTracks({}); onEdgesChange(changes); }}
           onBeforeDelete={async () => { recordHistory(); return true; }}
           onNodeDragStart={() => { recordHistory(); }}
-          onConnect={connect} onNodeClick={(_, node) => { setSelected(node.id); setPickingKey(""); }}
+          onConnect={connect} onConnectEnd={connectionMenu.onConnectEnd} onNodeClick={(_, node) => { setSelected(node.id); setPickingKey(""); }}
           onEdgeClick={() => setSelected("")} onPaneClick={() => { setSelected(""); setPickingKey(""); }} defaultEdgeOptions={{ interactionWidth: 30 }}
-          deleteKeyCode={busy ? null : ["Backspace", "Delete"]} fitView>
+          deleteKeyCode={busy ? null : ["Backspace", "Delete"]}
+          minZoom={CANVAS_MIN_ZOOM} maxZoom={CANVAS_MAX_ZOOM} zoomOnScroll fitView>
           <Background /><Controls />
         </ReactFlow>}
+        {!hidden && connectionMenu.menu && <ConnectionNodeMenu menu={connectionMenu.menu} options={connectionChoices}
+          onChoose={addConnectedNode} onClose={connectionMenu.closeMenu} />}
       </section>
     </div>
   </main>;

@@ -6,7 +6,10 @@ import "./canvas-groups.css";
 import "./example-drag.css";
 import "./ollama-chat.css";
 import "../components/StoryboardTab.css";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type WheelEvent as ReactWheelEvent } from "react";
+import {
+  useCallback, useEffect, useMemo, useRef, useState,
+  type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent,
+} from "react";
 import { useRouter } from "next/navigation";
 import ApiKeySetupRedirect from "@/components/ApiKeySetupRedirect";
 import {
@@ -14,6 +17,8 @@ import {
   useNodesState, useEdgesState, type Connection, type Edge, type Node, type ReactFlowInstance,
 } from "@xyflow/react";
 import { registry } from "@/lib/registry";
+import { storyboardConnectionCompatible } from "@/lib/storyboard-connection-compatibility";
+import { commercialPlan, commercialRequest, isCommercialType } from "@/lib/commercial";
 import { runGraph } from "@/lib/executor";
 import {
   estimateNodeCost,
@@ -33,6 +38,7 @@ import {
   createFirstLastFrameWorkflowNodes,
   createImageToVideoWorkflowNodes,
   createWorkflowNodes,
+  createCommercialPresetWorkflow,
   availableStoryboardPosition,
   createCharacterSheetWorkflowNodes,
   getFirstLastFrameModelOptions,
@@ -49,6 +55,7 @@ import {
 import { validateWorkflow, type WorkflowValidationIssue } from "@/lib/workflow-validation";
 import type { Graph, NodeStatus } from "@/lib/types";
 import WorkflowNode, { WorkflowRunContext, mediaFileType, resolveMediaBlob } from "@/components/WorkflowNode";
+import { ConnectionNodeMenu, useConnectionNodeMenu } from "@/components/ConnectionNodeMenu";
 import VideoEditor, { type VideoAsset } from "@/components/VideoEditor";
 import Compositor from "@/components/Compositor";
 import StoryboardTab from "@/components/StoryboardTab";
@@ -64,6 +71,7 @@ import {
   type ProjectFolderSession,
 } from "@/lib/project-folder-storage";
 import { isProjectWorkspaceView, type ProjectWorkspaceView } from "@/lib/project-workspace";
+import type { ProjectManifestAsset } from "@/lib/project-manifest";
 import {
   archiveLegacyStoryboardNodes, hasValidWorkflowEdgeReferences, normalizeLegacyStoryboardArchive,
   stripInvalidWorkflowConnections, type LegacyStoryboardArchive,
@@ -102,12 +110,15 @@ import { normalizeShotBreakdown, verifyNumberedShots } from "@/lib/storyboard2-s
 import { appendFrameVersion, shotFramePlan, storyboardShotNodes, frameVersions } from "@/lib/storyboard2-frames";
 import { firstStoryboardReference, storyboardSheetPlan } from "@/lib/storyboard2-sheet-board";
 import { adjustAutomaticStoryboardPosition, automaticUpdatedStoryboard } from "@/lib/storyboard2-auto-board";
-import { inspectImageDataUrlMetadata } from "@/lib/project-media-browser";
+import { automaticPanelSplitter } from "@/lib/storyboard-panel-auto";
+import { inspectImageDataUrlMetadata, inspectMediaAssetMetadata } from "@/lib/project-media-browser";
 import { normalizeStoryboardCharacterAnalysis } from "@/lib/storyboard-character-analysis";
 import { applyLocationDescription, approvedLocationOutput, locationDescriptionTarget, normalizeLocationAnalysis } from "@/lib/storyboard2-location-review";
 import { splitLocationDescription } from "@/lib/storyboard2-location-description";
 import {
   createUnknownMediaAssetMetadata,
+  extraWorkflowGeneratedImages,
+  projectMediaFromManifest,
   workflowOutputMediaId,
   workflowOutputSnapshotMediaId,
   workflowOutputMediaSource,
@@ -120,12 +131,14 @@ import {
   registerProjectMediaAsset,
   restoreWorkflowVideoSnapshot,
 } from "@/lib/project-media-storage";
+import { saveGeneratedWorkflowImage } from "@/lib/workflow-generated-image";
 import CanvasGroups from "@/components/CanvasGroups";
 import { ExampleDragPreview, useExampleDrag } from "@/components/ExampleDrag";
 import OllamaChat from "@/components/OllamaChat";
 import { createCanvasGroup, groupBoundsForNodes, normalizeCanvasGroups, type CanvasGroup } from "@/lib/canvas-groups";
 import { autoLayoutWorkflow } from "@/lib/workflow-layout";
-import { zoomCanvasAtPoint } from "@/lib/canvas-zoom";
+import { CANVAS_MAX_ZOOM, CANVAS_MIN_ZOOM } from "@/lib/canvas-zoom";
+import { useCanvasNodeWheelZoom } from "@/lib/use-canvas-node-wheel-zoom";
 import {
   type OllamaApplyResult,
   type OllamaPromptApplyResult,
@@ -424,7 +437,8 @@ function normalizeWorkflowLibrary(value: unknown): {
       workflows: workflowsWithoutEmbeddedCharacters,
       characters,
       visualize: normalizeVisualizeGraph(value.visualize),
-      activeView: isProjectWorkspaceView(value.activeView) ? value.activeView : "workflow",
+      activeView: value.activeView === "storyboard" ? "workflow"
+        : isProjectWorkspaceView(value.activeView) ? value.activeView : "workflow",
       lastWorkflowId: workflows.find((workflow) => workflow.id === value.lastWorkflowId && !workflow.workspace)?.id
         ?? workflows.find((workflow) => workflow.id === activeWorkflowId && !workflow.workspace)?.id
         ?? workflows.find((workflow) => !workflow.workspace)?.id,
@@ -525,6 +539,7 @@ function formatRunCost(total: number, withoutEstimate: number) {
 export default function Page() {
   const router = useRouter();
   const [activeView, setActiveView] = useState<ProjectWorkspaceView>("workflow");
+  const [workflowSection, setWorkflowSection] = useState<"builder" | "commercials">("builder");
   const [uiTheme, setUiTheme] = useState<UiTheme>("midnight");
   const [uiButtonColor, setUiButtonColor] = useState<UiButtonColor>("blue");
   const [runMode, setRunMode] = useState<RunMode>("all");
@@ -532,6 +547,7 @@ export default function Page() {
   const [runModeMenuPosition, setRunModeMenuPosition] = useState({ top: 0, right: 12 });
   const [themeError, setThemeError] = useState("");
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
+  const [fitInitialCanvas, setFitInitialCanvas] = useState(true);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [groups, setGroups] = useState<CanvasGroup[]>([]);
   const [visualize, setVisualize] = useState<VisualizeGraph>({ nodes: [], edges: [] });
@@ -550,6 +566,7 @@ export default function Page() {
     setStoryboardClearKey((k) => k + 1);
   };
   const [projectMediaAssets, setProjectMediaAssets] = useState<ProjectMediaAsset[]>([]);
+  const [projectMediaScope, setProjectMediaScope] = useState<{ sessionKey: string; assets: ProjectManifestAsset[] } | null>(null);
   const [projectSession, setProjectSession] = useState<ProjectFolderSession | null>(null);
   const [projectSessionReady, setProjectSessionReady] = useState(false);
   const [projectSessionEpoch, setProjectSessionEpoch] = useState(0);
@@ -559,22 +576,7 @@ export default function Page() {
   const [registeredSaveHandlers, setRegisteredSaveHandlers] = useState({ editor: false, compositor: false });
   const groupCanvasRef = useRef<HTMLElement>(null);
   const groupFlowRef = useRef<ReactFlowInstance<Node, Edge> | null>(null);
-  const zoomWorkflowOnNodeWheel = (event: ReactWheelEvent<HTMLElement>) => {
-    if (event.deltaY === 0 || !(event.target instanceof Element)) return;
-    if (!event.target.closest(".react-flow__node") || event.target.closest(".nowheel, input, textarea, select, [contenteditable='true']")) return;
-    const flow = groupFlowRef.current;
-    if (!flow) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const bounds = event.currentTarget.getBoundingClientRect();
-    void flow.setViewport(zoomCanvasAtPoint(
-      flow.getViewport(),
-      { x: event.clientX - bounds.left, y: event.clientY - bounds.top },
-      event.deltaY,
-      0.001,
-      2,
-    ), { duration: 0 });
-  };
+  useCanvasNodeWheelZoom(groupCanvasRef, groupFlowRef);
   const [workflowName, setWorkflowName] = useState(DEFAULT_WORKFLOW_NAME);
   const [workflows, setWorkflows] = useState<SavedWorkflow[]>([]);
   const [activeWorkflowId, setActiveWorkflowId] = useState("");
@@ -582,6 +584,7 @@ export default function Page() {
   const [storageReady, setStorageReady] = useState(false);
   const [storageStatus, setStorageStatus] = useState("Loading saved workflow…");
   const [storageError, setStorageError] = useState("");
+  const [generationSaveError, setGenerationSaveError] = useState("");
   const [isRunning, setIsRunning] = useState(false);
   const [lowSettingsNodeIds, setLowSettingsNodeIds] = useState<string[]>([]);
   const [lowRunSummary, setLowRunSummary] = useState("");
@@ -603,12 +606,14 @@ export default function Page() {
   const ollamaPromptContextRef = useRef<OllamaPromptContext | null>(null);
   const projectSessionRef = useRef<ProjectFolderSession | null>(null);
   const registeredMediaUrls = useRef(new Map<string, string>());
+  const generatedImageSaves = useRef(new Map<string, Promise<void>>());
   const generatedVideoSaves = useRef(new Map<string, Promise<{
     asset: ProjectMediaAsset;
     file: File;
     projectName: string;
   }>>());
   const workflowSessionKey = projectSession?.sessionKey ?? "local";
+  const connectionMenu = useConnectionNodeMenu(`${workflowSessionKey}:${activeWorkflowId}:${activeView}`);
   const ollamaStoryboardContext = useMemo(() => activeView === "storyboard" && activeWorkflowId
     ? createOllamaStoryboardContext(
       storyboard,
@@ -638,12 +643,13 @@ export default function Page() {
   const saveCharacterReferenceAsset = useCallback(async (
     file: File,
     metadata: ProjectMediaAsset["metadata"],
+    kind: "character-reference" | "storyboard-panel" | "commercial-reference" = "character-reference",
   ) => {
     if (!file.type.startsWith("image/") || file.size <= 0 || file.size > 20 * 1024 * 1024) {
       throw new Error("Character reference images must be non-empty image files of 20 MB or less.");
     }
     const sessionAtStart = projectSessionRef.current;
-    const id = `character-reference:${crypto.randomUUID()}`;
+    const id = `${kind}:${crypto.randomUUID()}`;
     const asset: ProjectMediaAsset = {
       id,
       name: file.name,
@@ -772,12 +778,59 @@ export default function Page() {
     if (await isWorkflowVideoSnapshotSuppressed(assetId)) return null;
     return ensureWorkflowVideoSaved(workflowId, nodeId, port, url, name, sessionAtStart);
   }, [ensureWorkflowVideoSaved]);
+  const ensureWorkflowImageSaved = useCallback((
+    workflowId: string,
+    nodeId: string,
+    port: string,
+    value: string,
+    name: string,
+    session: ProjectFolderSession,
+  ) => {
+    const key = JSON.stringify([workflowId, nodeId, port, value, session.sessionKey]);
+    const existing = generatedImageSaves.current.get(key);
+    if (existing) return existing;
+    const saving = saveGeneratedWorkflowImage(
+      session, () => projectSessionRef.current?.sessionKey === session.sessionKey,
+      workflowId, nodeId, port, value, name,
+    ).then(() => {
+      if (projectSessionRef.current?.sessionKey === session.sessionKey) {
+        setProjectSessionEpoch((current) => current + 1);
+      }
+    });
+    generatedImageSaves.current.set(key, saving);
+    void saving.catch(() => {
+      if (generatedImageSaves.current.get(key) === saving) generatedImageSaves.current.delete(key);
+    });
+    return saving;
+  }, []);
   const updateProjectSession = useCallback((session: ProjectFolderSession | null) => {
+    if ((projectSessionRef.current?.sessionKey ?? "local") !== (session?.sessionKey ?? "local")) {
+      loadedWorkflowSessionKey.current = null;
+      setStorageReady(false);
+    }
     projectSessionRef.current = session;
     setProjectSession(session);
     setProjectSessionReady(true);
     setProjectSessionEpoch((current) => current + 1);
   }, []);
+
+  useEffect(() => {
+    if (!projectSession) return;
+    let active = true;
+    void readOrCreateProjectManifest(projectSession.handle).then(({ manifest }) => {
+      if (manifest.id !== projectSession.projectId) throw new Error("The selected project folder changed.");
+      if (active) setProjectMediaScope({
+        sessionKey: projectSession.sessionKey,
+        assets: manifest.assets,
+      });
+    }).catch((error: unknown) => {
+      if (!active) return;
+      setProjectMediaScope(null);
+      setStorageError(error instanceof Error ? error.message : "Could not load project media.");
+      setStorageStatus("Unable to load project media");
+    });
+    return () => { active = false; };
+  }, [projectSession, projectSessionEpoch, projectMediaAssets]);
 
   useEffect(() => {
     let active = true;
@@ -851,15 +904,21 @@ export default function Page() {
     document.addEventListener("pointerdown", closeOnOutsideClick);
     return () => document.removeEventListener("pointerdown", closeOnOutsideClick);
   }, [runModeMenuOpen]);
+  const scopedMediaAssets = useMemo(() => {
+    if (!projectSessionReady) return [];
+    if (!projectSession) return projectMediaAssets;
+    if (projectMediaScope?.sessionKey !== projectSession.sessionKey) return [];
+    return projectMediaFromManifest(projectMediaAssets, projectMediaScope.assets);
+  }, [projectMediaAssets, projectMediaScope, projectSession, projectSessionReady]);
   const videoAssets = useMemo<VideoAsset[]>(() => {
-    const savedOutputBases = new Set(projectMediaAssets.flatMap((asset) => {
+    const savedOutputBases = new Set(scopedMediaAssets.flatMap((asset) => {
       const marker = asset.id.lastIndexOf(":saved:");
       const hash = marker >= 0 ? asset.id.slice(marker + 7) : "";
       return asset.mediaKind === "video" && /^[a-f0-9]{64}$/.test(hash)
         ? [asset.id.slice(0, marker)]
         : [];
     }));
-    return projectMediaAssets
+    return scopedMediaAssets
       .filter((asset) => asset.mediaKind === "video"
         && (asset.id.startsWith("storyboard-take:")
           || (asset.id.startsWith("workflow-output:")
@@ -873,7 +932,7 @@ export default function Page() {
         projectAssetRevision: asset.revision ?? 0,
         metadata: asset.metadata,
       }));
-  }, [projectMediaAssets]);
+  }, [scopedMediaAssets]);
   const storyboardVideoCandidates = useMemo(() => activeWorkflowId
     ? collectStoryboardVideoCandidates(activeWorkflowId, nodes, edges, registry)
     : [], [activeWorkflowId, edges, nodes]);
@@ -916,6 +975,29 @@ export default function Page() {
   }, [activeView, activeWorkflowId, edges, isRunning, nodes, setEdges, setNodes, storageReady, workflowSessionKey]);
 
   useEffect(() => {
+    if (!storageReady || activeView !== "storyboard2" || !activeWorkflowId
+      || loadedWorkflowSessionKey.current !== workflowSessionKey || isRunning) return;
+    const frame = window.requestAnimationFrame(() => {
+      const flow = groupFlowRef.current;
+      if (!flow || activeWorkflowIdRef.current !== activeWorkflowId) return;
+      try {
+        const plan = automaticPanelSplitter(flow.getNodes(), flow.getEdges());
+        if (!plan) return;
+        setNodes((current) => [
+          ...current.map((node) => node.id === plan.imageId && isRecord(node.data.params)
+            ? { ...node, data: { ...node.data, params: { ...node.data.params, autoPanelSplitterHandled: true } } } : node),
+          ...(plan.node ? [plan.node] : []),
+        ]);
+        const newEdge = plan.edge;
+        if (newEdge) setEdges((current) => [...current, newEdge]);
+      } catch (error) {
+        setStorageError(error instanceof Error ? error.message : "Could not prepare the panel splitter.");
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeView, activeWorkflowId, edges, isRunning, nodes, setEdges, setNodes, storageReady, workflowSessionKey]);
+
+  useEffect(() => {
     if (!storageReady || !activeWorkflowId) return;
     const pending: Array<{
       kind: "video" | "image";
@@ -925,11 +1007,35 @@ export default function Page() {
       const data = node.data as {
         type?: string;
         title?: string;
-        params?: { title?: string };
+        params?: { title?: string; last_output_urls?: unknown };
         outputs?: Record<string, unknown>;
       };
       const definition = data.type ? registry[data.type] : undefined;
       if (!data.type || !definition || ["Input", "Output", "Assistant"].includes(definition.category)) continue;
+      const session = projectSessionRef.current;
+      const name = data.params?.title || data.title || definition.label || "Generated media";
+      if (session && (data.type === FLUX3_NODE_TYPE || data.type === FLUX3_VIDEO_NODE_TYPE)
+        && Array.isArray(data.params?.last_output_urls)) {
+        const kind = data.type === FLUX3_NODE_TYPE ? "image" : "video";
+        for (const value of data.params.last_output_urls) {
+          if (typeof value !== "string" || value === data.outputs?.[kind] || !workflowOutputMediaSource(kind, value)) continue;
+          const saveKey = JSON.stringify([activeWorkflowId, node.id, kind, value, session.sessionKey]);
+          const videoSaveKey = `${activeWorkflowId}:${node.id}:${kind}:${value}:${session.sessionKey}`;
+          if (kind === "image" && !generatedImageSaves.current.has(saveKey)) {
+            pending.push({
+              kind: "image",
+              promise: ensureWorkflowImageSaved(activeWorkflowId, node.id, kind, value, name, session)
+                .then(() => undefined),
+            });
+          } else if (kind === "video" && !generatedVideoSaves.current.has(videoSaveKey)) {
+            pending.push({
+              kind: "video",
+              promise: ensureWorkflowVideoSavedUnlessDeleted(activeWorkflowId, node.id, kind, value, name, session)
+                .then((saved) => saved?.asset),
+            });
+          }
+        }
+      }
       for (const [port, value] of Object.entries(data.outputs ?? {})) {
         const mediaKind = definition.outputs[port];
         if ((mediaKind !== "video" && mediaKind !== "image")
@@ -937,6 +1043,17 @@ export default function Page() {
         const source = workflowOutputMediaSource(mediaKind, value);
         if (!source) continue;
         const id = workflowOutputMediaId(activeWorkflowId, node.id, port);
+        if (mediaKind === "image" && session) {
+          const saveKey = JSON.stringify([activeWorkflowId, node.id, port, value, session.sessionKey]);
+          if (!generatedImageSaves.current.has(saveKey)) {
+            pending.push({
+              kind: "image",
+              promise: ensureWorkflowImageSaved(activeWorkflowId, node.id, port, value, name, session)
+                .then(() => undefined),
+            });
+          }
+          continue;
+        }
         const sourceId = `${activeWorkflowId}:${node.id}:${port}`;
         const alreadySavedAsTake = mediaKind === "video"
           && workflowsRef.current.some((workflow) => workflow.id === activeWorkflowId
@@ -963,7 +1080,6 @@ export default function Page() {
           continue;
         }
         registeredMediaUrls.current.set(id, value);
-        const name = data.params?.title || data.title || definition.label || "Generated media";
         if (mediaKind === "video") {
           if (alreadySavedAsTake) continue;
           const saving = ensureWorkflowVideoSavedUnlessDeleted(activeWorkflowId, node.id, port, value, name)
@@ -1010,18 +1126,22 @@ export default function Page() {
       const failureIndex = results.findIndex((result) => result.status === "rejected");
       if (failureIndex >= 0) {
         const failure = results[failureIndex];
-        setStorageError(failure.status === "rejected" && failure.reason instanceof Error
-          ? failure.reason.message : "Could not save generated media.");
+        const message = failure.status === "rejected" && failure.reason instanceof Error
+          ? failure.reason.message : "Could not save generated media.";
+        setStorageError(message);
         setStorageStatus(pending[failureIndex].kind === "video"
           ? "Unable to save generated video locally"
           : "Unable to register shared media");
+        if (projectSessionRef.current) {
+          setGenerationSaveError(`Some generated media could not be saved to the project: ${message} To retry available media, select All media in current workflow in the Project menu and click Copy into project.`);
+        }
       }
       await refreshProjectMediaAssets();
     }).catch((error: unknown) => {
       setStorageError(error instanceof Error ? error.message : "Could not refresh shared media.");
       setStorageStatus("Unable to refresh shared media");
     });
-  }, [activeWorkflowId, ensureWorkflowVideoSavedUnlessDeleted, nodes, projectSession?.sessionKey, refreshProjectMediaAssets, storageReady]);
+  }, [activeWorkflowId, ensureWorkflowImageSaved, ensureWorkflowVideoSavedUnlessDeleted, nodes, projectSession?.sessionKey, refreshProjectMediaAssets, storageReady]);
 
   useEffect(() => {
     if (!projectSessionReady) return;
@@ -1045,10 +1165,7 @@ export default function Page() {
               archivedNodes = normalized.archivedNodes;
               restoredFromDevice = true;
             } else {
-              const browserLibrary = readBrowserWorkflowLibrary();
-              library = browserLibrary.library;
-              removedConnections = browserLibrary.removedConnections;
-              archivedNodes = browserLibrary.archivedNodes;
+              library = createDefaultWorkflowLibrary();
               await saveProjectWorkspaceState(projectSession.handle, projectSession.projectId, library);
             }
           } else {
@@ -1083,7 +1200,7 @@ export default function Page() {
           loadedWorkflowSessionKey.current = workflowSessionKey;
           setStorageError("");
           const restoreStatus = projectSession
-            ? restoredFromDevice ? "Restored from project folder" : "Copied browser workflows into project"
+            ? restoredFromDevice ? "Restored from project folder" : "Created new project workspace"
             : restoredFromDevice ? "Restored from this device" : "Auto-saved on this device";
           const notices = [
             removedConnections > 0 ? `removed ${removedConnections} invalid connection${removedConnections === 1 ? "" : "s"}` : "",
@@ -1204,11 +1321,22 @@ export default function Page() {
   const saveProjectNow = useCallback(async () => {
     if (!projectSession) throw new Error("Open a project folder before saving the project.");
     if (!projectSessionReady) throw new Error("The project workspace is still loading.");
+    if (runInProgress.current) throw new Error("Wait for the workflow and generated media to finish saving.");
     setProjectSaving(true);
     setProjectSaveError("");
     setProjectSaveStatus("Saving project…");
     const failures: string[] = [];
     const saveTasks: Array<[string, () => Promise<void>]> = [
+      ["Generated media", async () => {
+        await Promise.all([
+          ...Array.from(generatedImageSaves.current.entries())
+            .filter(([key]) => JSON.parse(key)[4] === projectSession.sessionKey)
+            .map(([, saving]) => saving),
+          ...Array.from(generatedVideoSaves.current.entries())
+            .filter(([key]) => key.endsWith(`:${projectSession.sessionKey}`))
+            .map(([, saving]) => saving),
+        ]);
+      }],
       ["Workflow and storyboard", async () => {
         if (!saveWorkflowLocally(true)) {
           throw new Error("The workflow is still loading and cannot be saved.");
@@ -1252,7 +1380,22 @@ export default function Page() {
     await saveProjectNow();
   }, [saveProjectNow]);
 
+  const saveBeforeProjectSwitch = useCallback(async () => {
+    if (!projectSessionReady || !storageReady) throw new Error("Wait for the current workspace to finish loading.");
+    if (projectSession) {
+      await saveProjectNow();
+      return;
+    }
+    if (!editorSaveHandler.current || !compositorSaveHandler.current) {
+      throw new Error("Wait for the editor and compositor to finish loading.");
+    }
+    if (!saveWorkflowLocally(true)) throw new Error("Could not save the current workflow before switching projects.");
+    await editorSaveHandler.current();
+    await compositorSaveHandler.current();
+  }, [projectSession, projectSessionReady, saveProjectNow, saveWorkflowLocally, storageReady]);
+
   const clearCanvas = () => {
+    if (!window.confirm("Clear this canvas? Its nodes, connections, and groups will be removed. Saved media and other workflows will be kept. This cannot be undone.")) return;
     setNodes([]);
     setEdges([]);
     setGroups([]);
@@ -1305,6 +1448,15 @@ export default function Page() {
         ...node, position: { x: node.position.x + position.x - 80, y: node.position.y + position.y - 80 },
       }));
     }
+    if (dropPosition) {
+      const droppedNode = additions.nodes.find((node) => node.data.type === type);
+      if (droppedNode) {
+        const offset = { x: dropPosition.x - droppedNode.position.x, y: dropPosition.y - droppedNode.position.y };
+        additions.nodes = additions.nodes.map((node) => ({
+          ...node, position: { x: node.position.x + offset.x, y: node.position.y + offset.y },
+        }));
+      }
+    }
     setNodes((ns) => [...ns, ...additions.nodes]);
     if (additions.edges.length) setEdges((es) => [...es, ...additions.edges]);
     if (groupExample && additions.nodes.length) {
@@ -1328,19 +1480,27 @@ export default function Page() {
           console.error(`Could not create a group for ${def.label}: the example did not finish loading.`);
         }
       };
+
       window.requestAnimationFrame(groupExampleWhenMeasured);
     }
   };
 
-  const addVfxRelightWorkflow = () => {
+  const addCommercialPreset = (kind: "product" | "character" | "location") => {
+    const position = availableStoryboardPosition(nodes, { x: 100, y: 100 });
+    const preset = createCommercialPresetWorkflow(kind, registry, position);
+    setNodes((current) => [...current, ...preset.nodes]);
+    if (preset.edges.length) setEdges((current) => [...current, ...preset.edges]);
+  };
+
+  const addVfxRelightWorkflow = (dropPosition?: { x: number; y: number }) => {
     try {
-      const position = activeView === "storyboard2"
+      const position = dropPosition ?? (activeView === "storyboard2"
         ? {
           x: nodes[0]?.position.x ?? 120,
           y: Math.max(80, ...nodes.map((node) =>
             node.position.y + (node.measured?.height ?? node.height ?? 500))) + 100,
         }
-        : { x: 100 + nodes.length * 30, y: 100 + nodes.length * 20 };
+        : { x: 100 + nodes.length * 30, y: 100 + nodes.length * 20 });
       const additions = createVfxRelightWorkflow(registry, position);
       if (activeView === "storyboard2") {
         const layout = autoLayoutWorkflow(additions.nodes, additions.edges, [], () => undefined, "vertical");
@@ -1403,19 +1563,46 @@ export default function Page() {
 
   const exampleDrag = useExampleDrag(groupCanvasRef, (type, screenPosition) => {
     const flow = groupFlowRef.current;
-    if (flow) addNode(type, true, flow.screenToFlowPosition(screenPosition));
-    else console.error("Could not place the example: the canvas is not ready.");
+    if (!flow) {
+      setStorageStatus("Unable to add node");
+      setStorageError("The canvas is not ready. Try dragging the node again.");
+      return;
+    }
+    const position = flow.screenToFlowPosition(screenPosition);
+    if (nodes.length === 0) setFitInitialCanvas(false);
+    if (type === "__vfx-relight-workflow__") addVfxRelightWorkflow(position);
+    else addNode(type, videoModelTypes.some((videoType) => videoType === type), position);
+  });
+  const nodeDragProps = (type: string, label = registry[type].label) => ({
+    onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => exampleDrag.onPointerDown(event, type, label),
+    onPointerMove: exampleDrag.onPointerMove,
+    onPointerUp: exampleDrag.onPointerUp,
+    onPointerCancel: exampleDrag.onPointerCancel,
+    onLostPointerCapture: exampleDrag.onPointerCancel,
+    onClickCapture: exampleDrag.onClickCapture,
+    onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => event.preventDefault(),
   });
 
   const isValidConnection = useCallback(
-    (c: Connection | Edge) => {
-      const s = nodes.find((n) => n.id === c.source);
-      const t = nodes.find((n) => n.id === c.target);
+    (c: Connection | Edge, graphNodes = nodes, graphEdges = edges) => {
+      const s = graphNodes.find((n) => n.id === c.source);
+      const t = graphNodes.find((n) => n.id === c.target);
       if (!s || !t || !c.sourceHandle || !c.targetHandle) return false;
       const sourceType = (s.data as { type: string }).type;
       const targetType = (t.data as { type: string }).type;
-      const a = registry[sourceType].outputs[c.sourceHandle];
+      if (targetType === "commercial/sheet") {
+        const targetParams = isRecord(t.data.params) ? t.data.params : {};
+        if (c.targetHandle !== "hero" || sourceType !== `commercial/${targetParams.kind}`) return false;
+      }
+      if (targetType === "commercial/product") {
+        const sourceParams = isRecord(s.data.params) ? s.data.params : {};
+        const expected = c.targetHandle === "character" ? "character" : c.targetHandle === "location" ? "location" : "";
+        if (!expected || !(sourceType === `commercial/${expected}`
+          || sourceType === "commercial/sheet" && sourceParams.kind === expected)) return false;
+      }
+      const a = registry[sourceType]?.outputs[c.sourceHandle];
       const targetDef = registry[targetType];
+      if (!a || !targetDef || targetDef.disabledInputs?.[c.targetHandle]) return false;
       const condition = targetDef.conditionalInputs?.[c.targetHandle];
       const targetParams = (t.data as { params?: Record<string, unknown> }).params ?? {};
       if (condition && targetParams[condition.param] !== condition.value) return false;
@@ -1431,7 +1618,7 @@ export default function Page() {
             && (handle === "video" || handle === "reference_images"));
         if (!available) return false;
         if (handle === "reference_images") {
-          const currentCount = edges.filter((edge) => edge.target === c.target && edge.targetHandle === handle
+          const currentCount = graphEdges.filter((edge) => edge.target === c.target && edge.targetHandle === handle
             && edge.source !== c.source).length;
           const maximum = original ? 5 : 10;
           if (currentCount >= maximum) return false;
@@ -1456,20 +1643,20 @@ export default function Page() {
         if (!available) return false;
         const imageHandles = ["image", "middle_images", "last_image", "end_image", "reference_images"];
         if (imageHandles.includes(handle)) {
-          const currentImages = edges.filter((edge) => edge.target === c.target
+          const currentImages = graphEdges.filter((edge) => edge.target === c.target
             && imageHandles.includes(edge.targetHandle ?? "")
             && !(edge.source === c.source && edge.targetHandle === handle)).length;
           if (currentImages >= 10) return false;
           if (handle === "middle_images" && currentImages >= 10) return false;
         }
-        const referenceVideos = edges.filter((edge) => edge.target === c.target
+        const referenceVideos = graphEdges.filter((edge) => edge.target === c.target
           && /^reference_video_[1-5]$/.test(edge.targetHandle ?? "")
           && !(edge.source === c.source && edge.targetHandle === handle)).length;
         if (handle.startsWith("reference_video_")
           && referenceVideos >= (isEdit ? 4 : 5)) return false;
       }
       const b = targetDef.inputs[c.targetHandle];
-      return a === b || a === "any" || b === "any";
+      return Boolean(b && (a === b || a === "any" || b === "any"));
     },
     [edges, nodes]
   );
@@ -1547,6 +1734,118 @@ export default function Page() {
     },
     [edges, nodes, setEdges, setNodes]
   );
+
+  type ConnectionChoice = {
+    key: string; label: string; detail: string; type: string; handle: string;
+    params: Record<string, unknown>;
+  };
+  const connectionChoices: ConnectionChoice[] = [];
+  const pendingConnection = connectionMenu.menu;
+  const originalNode = nodes.find((node) => node.id === pendingConnection?.nodeId);
+  if (pendingConnection && originalNode) {
+    const types = [
+      ...(activeView === "storyboard2" ? Object.keys(registry).filter((type) =>
+        type.startsWith("storyboard2/") && !["storyboard2/turnaround", "storyboard2/storyboard-image"].includes(type)) : []),
+      ...(activeView === "workflow" ? ["commercial/character", "commercial/location", "commercial/product"] : []),
+      ...imageModelGroups.flatMap((group) => group.types), ...videoModelTypes,
+      ...utilityGroups.flatMap((group) => group.types),
+    ];
+    const imageToVideoOptions = pendingConnection.handleType === "source"
+      ? getImageToVideoModelOptions(registry) : [];
+    const occupied = pendingConnection.handleType === "target" && edges.some((edge) =>
+      edge.target === pendingConnection.nodeId && edge.targetHandle === pendingConnection.handleId);
+    if (!occupied) for (const type of types) {
+      const def = registry[type];
+      if (!def) continue;
+      const defaults = Object.fromEntries(def.params.map((param) => [param.key, param.default ?? ""]));
+      const variants: { params: Record<string, unknown>; input?: string; suffix?: string }[] = [{ params: defaults }];
+      if (pendingConnection.handleType === "source") {
+        const video = imageToVideoOptions.find((option) => option.type === type);
+        if (video) variants.push({ params: { ...defaults, ...video.params }, input: video.imageHandle, suffix: "image to video" });
+        if (type === FLUX3_NODE_TYPE) variants.push({
+          params: normalizeFlux3Params({ ...FLUX3_DEFAULTS, task: "edit" }),
+          input: "reference_images", suffix: "image edit",
+        });
+      }
+      for (const variant of variants) {
+        const candidate: Node = { id: "__connection_candidate__", position: { x: 0, y: 0 },
+          data: { type, params: variant.params } };
+        const ports = pendingConnection.handleType === "source" ? def.inputs : def.outputs;
+        for (const handle of Object.keys(ports)) {
+          if (variant.input && handle !== variant.input) continue;
+          if (pendingConnection.handleType === "source") {
+            if (def.disabledInputs?.[handle]) continue;
+            const condition = def.conditionalInputs?.[handle];
+            if (condition && variant.params[condition.param] !== condition.value) continue;
+            if (!variant.input && [WAN_NODE_TYPE, MINIMAX_NODE_TYPE, FLUX3_NODE_TYPE, FLUX3_VIDEO_NODE_TYPE]
+              .includes(type) && handle !== "prompt") continue;
+            if (type === "storyboard2/storyboard-sheet" && handle === "storyboard") continue;
+            if (["storyboard2/hero", "storyboard2/location-hero"].includes(type) && handle === "storyboard") continue;
+          }
+          const connection: Connection = pendingConnection.handleType === "source"
+            ? { source: originalNode.id, sourceHandle: pendingConnection.handleId, target: candidate.id, targetHandle: handle }
+            : { source: candidate.id, sourceHandle: handle, target: originalNode.id, targetHandle: pendingConnection.handleId };
+          const sourceType = String((pendingConnection.handleType === "source" ? originalNode : candidate).data.type);
+          const targetType = String((pendingConnection.handleType === "source" ? candidate : originalNode).data.type);
+          if (!storyboardConnectionCompatible(sourceType, connection.sourceHandle!, targetType, connection.targetHandle!)) continue;
+          if (!isValidConnection(connection, [...nodes, candidate], edges)) continue;
+          connectionChoices.push({
+            key: `${type}:${handle}:${variant.suffix ?? "default"}`, type, handle, params: variant.params,
+            label: variant.suffix ? `${def.label} · ${variant.suffix}` : def.label,
+            detail: `${pendingConnection.handleType === "source" ? "Input" : "Output"}: ${handle.replaceAll("_", " ")}`,
+          });
+        }
+      }
+    }
+  }
+  const addConnectedNode = (key: string) => {
+    const choice = connectionChoices.find((item) => item.key === key);
+    const menu = connectionMenu.menu;
+    const flow = groupFlowRef.current;
+    if (!choice || !menu || !flow || !nodes.some((node) => node.id === menu.nodeId)) {
+      setStorageStatus("Unable to add node");
+      setStorageError("The canvas or connector is no longer available.");
+      connectionMenu.closeMenu();
+      return;
+    }
+    const position = flow.screenToFlowPosition({ x: menu.x, y: menu.y });
+    const additions = createWorkflowNodes(choice.type, registry, position);
+    const selected = additions.nodes.find((node) => node.data.type === choice.type);
+    if (!selected) {
+      setStorageStatus("Unable to add node");
+      setStorageError("The selected node could not be created.");
+      connectionMenu.closeMenu();
+      return;
+    }
+    selected.data = { ...selected.data, params: choice.params };
+    if (menu.handleType === "source" && choice.handle === "prompt") {
+      const autoPromptIds = new Set(additions.edges.filter((edge) =>
+        edge.target === selected.id && edge.targetHandle === "prompt").map((edge) => edge.source));
+      additions.nodes = additions.nodes.filter((node) => !autoPromptIds.has(node.id));
+      additions.edges = additions.edges.filter((edge) => !autoPromptIds.has(edge.source));
+    }
+    if (activeView === "storyboard2" && additions.nodes.length > 1) {
+      additions.nodes = autoLayoutWorkflow(additions.nodes, additions.edges, [], () => undefined, "vertical").nodes;
+    }
+    const selectedPosition = additions.nodes.find((node) => node.id === selected.id)!.position;
+    const offset = { x: position.x - selectedPosition.x, y: position.y - selectedPosition.y };
+    additions.nodes = additions.nodes.map((node) => ({
+      ...node, position: { x: node.position.x + offset.x, y: node.position.y + offset.y },
+    }));
+    const connection: Connection = menu.handleType === "source"
+      ? { source: menu.nodeId, sourceHandle: menu.handleId, target: selected.id, targetHandle: choice.handle }
+      : { source: selected.id, sourceHandle: choice.handle, target: menu.nodeId, targetHandle: menu.handleId };
+    if (!isValidConnection(connection, [...nodes, ...additions.nodes], [...edges, ...additions.edges])) {
+      setStorageStatus("Unable to add node");
+      setStorageError("The connector is no longer compatible.");
+      connectionMenu.closeMenu();
+      return;
+    }
+    setNodes((current) => [...current, ...additions.nodes]);
+    setEdges((current) => addEdge(connection, [...current, ...additions.edges]));
+    setStorageError("");
+    connectionMenu.closeMenu();
+  };
 
   const patch = (id: string, data: object) =>
     setNodes((ns) => ns.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...data } } : n)));
@@ -1689,13 +1988,15 @@ export default function Page() {
     const shouldUseLowSettings = lowSettings && !targetIds;
     let graph: Graph;
     try {
-      const referenceScopeIds = targetIds ? new Set<string>() : undefined;
-      if (referenceScopeIds) {
-        const pending = [...(targetIds ?? [])];
+      const referenceScopeIds = new Set<string>();
+      {
+        const pending = targetIds ? [...targetIds] : nodes.filter((node) => !isCommercialType(String(node.data.type))).map((node) => node.id);
         while (pending.length) {
           const currentId = pending.pop();
           if (!currentId || referenceScopeIds.has(currentId)) continue;
           referenceScopeIds.add(currentId);
+          const currentNode = nodes.find((node) => node.id === currentId);
+          if (currentNode && isCommercialType(String(currentNode.data.type))) continue;
           for (const edge of edges) {
             if (edge.target === currentId) pending.push(edge.source);
           }
@@ -1720,6 +2021,17 @@ export default function Page() {
         referenceScopeIds,
       );
       const sessionAtStart = projectSessionRef.current;
+      graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
+        if (!isCommercialType(node.type) || (referenceScopeIds && !referenceScopeIds.has(node.id))) return node;
+        const approved = node.params.approved;
+        if (!isRecord(approved) || typeof approved.assetId !== "string" || !approved.assetId) return node;
+        const file = await loadCharacterReferenceFile(approved.assetId, sessionAtStart);
+        const image = await storyboardReferenceImageDataUrl(file);
+        if ((projectSessionRef.current?.sessionKey ?? null) !== (sessionAtStart?.sessionKey ?? null)) {
+          throw new Error("The project changed while loading an approved commercial image.");
+        }
+        return { ...node, params: { ...node.params, resolvedCommercialImage: image } };
+      }));
       graph.nodes = await Promise.all(graph.nodes.map(async (node) => {
         if (!["storyboard2/hero", "storyboard2/location-hero"].includes(node.type) || (referenceScopeIds && !referenceScopeIds.has(node.id))
           || !node.params.approvedHero) return node;
@@ -1770,6 +2082,8 @@ export default function Page() {
     const addUpstream = (id: string) => {
       if (inScope.has(id)) return;
       inScope.add(id);
+      const currentNode = graph.nodes.find((node) => node.id === id);
+      if (currentNode && isCommercialType(currentNode.type)) return;
       graph.edges.filter((edge) => edge.target === id).forEach((edge) => addUpstream(edge.source));
     };
     (targetIds ?? graph.nodes.map((node) => node.id)).forEach(addUpstream);
@@ -1789,6 +2103,9 @@ export default function Page() {
     runInProgress.current = true;
     setIsRunning(true);
     abort.current = new AbortController();
+    const generationSession = projectSessionRef.current;
+    const generationWorkflowId = activeWorkflowIdRef.current;
+    const generationSaves = new Map<string, Promise<unknown>>();
     try {
       await runGraph(graph, {
         cache: cache.current,
@@ -1799,9 +2116,47 @@ export default function Page() {
         onStatus: (id, status: NodeStatus, info) =>
           patch(id, info === undefined ? { status } : { status, log: info }),
         onOutput: (id, outputs) => {
-          if (!["storyboard2/hero", "storyboard2/reference-sheet", "storyboard2/turnaround", "storyboard2/location-hero", "storyboard2/location-sheet", "storyboard2/storyboard-image"].includes(
-            graph.nodes.find((node) => node.id === id)?.type ?? "",
-          )) patch(id, { outputs });
+          const node = graph.nodes.find((item) => item.id === id);
+          if (!node || ["storyboard2/hero", "storyboard2/reference-sheet", "storyboard2/turnaround", "storyboard2/location-hero", "storyboard2/location-sheet", "storyboard2/storyboard-image"].includes(node.type)) return;
+          patch(id, { outputs });
+          const definition = registry[node.type];
+          if (!generationSession || !definition || ["Input", "Output", "Assistant"].includes(definition.category)) return;
+          const name = String(node.params.title || definition.label || "Generated media");
+          const queue = (kind: "image" | "video", port: string, value: string) => {
+            if (!workflowOutputMediaSource(kind, value)) return;
+            const key = JSON.stringify([kind, id, port, value]);
+            if (generationSaves.has(key)) return;
+            let saving: Promise<unknown> | undefined;
+            if (kind === "image") {
+              saving = ensureWorkflowImageSaved(
+                generationWorkflowId, id, port, value, name, generationSession,
+              );
+            } else {
+              const sourceId = `${generationWorkflowId}:${id}:${port}`;
+              const savedAsTake = workflowsRef.current.some((workflow) => workflow.id === generationWorkflowId
+                && workflow.storyboard.scenes.some((scene) => scene.shots.some((shot) =>
+                  shot.generatedTakes?.some((take) =>
+                    take.sourceId === sourceId && take.videoUrl === value && Boolean(take.mediaAssetId)))));
+              if (!savedAsTake) saving = ensureWorkflowVideoSavedUnlessDeleted(
+                generationWorkflowId, id, port, value, name, generationSession,
+              );
+            }
+            if (saving) {
+              generationSaves.set(key, saving);
+              void saving.catch(() => {});
+            }
+          };
+          for (const [port, value] of Object.entries(outputs)) {
+            const kind = definition.outputs[port];
+            if ((kind === "image" || kind === "video") && typeof value === "string") queue(kind, port, value);
+          }
+          try {
+            for (const value of extraWorkflowGeneratedImages(node.type, outputs)) queue("image", "image", value);
+          } catch (error) {
+            const failed = Promise.reject(error);
+            void failed.catch(() => {});
+            generationSaves.set(JSON.stringify(["response", id]), failed);
+          }
         },
         onParams: (id, params) => setNodes((current) => current.map((node) => {
           if (node.id !== id) return node;
@@ -1819,6 +2174,21 @@ export default function Page() {
     } catch (e: unknown) {
       alert(e instanceof Error ? e.message : String(e));
     } finally {
+      const results = await Promise.allSettled(generationSaves.values());
+      const failures = results.flatMap((result) => result.status === "rejected"
+        ? [result.reason instanceof Error ? result.reason.message : String(result.reason)] : []);
+      if (failures.length) {
+        setGenerationSaveError(`Some generated media could not be saved to the project: ${failures.join(" ")} To retry available media, select All media in current workflow in the Project menu and click Copy into project.`);
+      }
+      if (generationSaves.size > 0) {
+        setProjectSessionEpoch((current) => current + 1);
+        try {
+          await refreshProjectMediaAssets();
+        } catch (error) {
+          const message = `The media list could not be refreshed: ${error instanceof Error ? error.message : String(error)}`;
+          setGenerationSaveError((current) => current ? `${current} ${message}` : message);
+        }
+      }
       abort.current = null;
       runInProgress.current = false;
       setIsRunning(false);
@@ -2296,6 +2666,109 @@ export default function Page() {
       abort.current = null;
       runInProgress.current = false;
       setIsRunning(false);
+    }
+  };
+
+  const generateCommercialImage = async (nodeId: string) => {
+    if (runInProgress.current) return;
+    let started = false;
+    let generated = false;
+    const workflowId = activeWorkflowIdRef.current;
+    const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+    try {
+      const flow = groupFlowRef.current;
+      const node = flow?.getNode(nodeId);
+      if (!flow || !node) throw new Error("Commercial node not found.");
+      if (isRecord(node.data.params) && node.data.params.candidateHistory !== undefined
+        && !Array.isArray(node.data.params.candidateHistory)) throw new Error("The commercial image history is invalid.");
+      const plan = commercialPlan(node, flow.getNodes(), flow.getEdges());
+      commercialRequest(plan.model.id, plan.prompt, plan.assetIds, plan.textOnly);
+      const ignored = plan.model.maxReferences === 0 && plan.assetIds.length > 0;
+      const currentParams = isRecord(node.data.params) ? node.data.params : {};
+      const previousJob = isRecord(currentParams.commercialJob) ? currentParams.commercialJob : {};
+      const pendingJob = typeof previousJob.prediction_id === "string" && previousJob.prediction_id
+        && !["completed", "succeeded", "success", "failed", "error", "cancelled"].includes(String(previousJob.last_status).toLowerCase());
+      if (!window.confirm(`${pendingJob ? `Atlas job ${previousJob.prediction_id} may still be running or billable. Check Atlas before retrying. ` : ""}Generate an image using ${plan.model.label}? The description${ignored ? " will be sent without the reference images" : plan.assetIds.length ? " and reference images will be sent to the provider" : " will be sent to the provider"}. Charges may apply. The previous approved image will be kept.`)) return;
+      const checkTarget = () => {
+        const currentFlow = groupFlowRef.current;
+        const current = currentFlow?.getNode(nodeId);
+        if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey
+          || activeWorkflowIdRef.current !== workflowId || !currentFlow || !current
+          || commercialPlan(current, currentFlow.getNodes(), currentFlow.getEdges()).signature !== plan.signature) {
+          throw new Error("The project, workflow, settings or references changed. Generate again.");
+        }
+      };
+      started = true;
+      runInProgress.current = true;
+      setIsRunning(true);
+      const controller = new AbortController();
+      abort.current = controller;
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params, commercialJob: null },
+          status: "running", log: "Preparing commercial image…" } } : item));
+      const images: string[] = [];
+      if (!ignored) {
+        for (const assetId of plan.assetIds) {
+          images.push(await storyboardReferenceImageDataUrl(await loadCharacterReferenceFile(assetId, projectSessionRef.current)));
+          controller.signal.throwIfAborted();
+          checkTarget();
+        }
+      }
+      const request = commercialRequest(plan.model.id, plan.prompt, images, plan.textOnly);
+      const definition = registry[request.model.nodeType];
+      if (!definition) throw new Error("The selected image provider is unavailable.");
+      const result = await definition.execute({
+        inputs: request.inputs, params: request.params, signal: controller.signal,
+        log: (message) => patch(nodeId, { status: "running", log: message }),
+        updateParams: (job) => setNodes((current) => current.map((item) => {
+          if (item.id !== nodeId || !isRecord(item.data.params)) return item;
+          const previous = isRecord(item.data.params.commercialJob) ? item.data.params.commercialJob : {};
+          return { ...item, data: { ...item.data, params: { ...item.data.params, commercialJob: { ...previous, ...job } } } };
+        })),
+      });
+      generated = true;
+      controller.signal.throwIfAborted();
+      checkTarget();
+      if (typeof result.image !== "string" || !result.image) throw new Error("The provider did not return an image.");
+      patch(nodeId, { status: "running", log: "Saving commercial image…" });
+      const blob = await resolveMediaBlob(result.image, controller.signal);
+      const { type, extension } = mediaFileType(blob, result.image);
+      if (!["image/png", "image/jpeg", "image/webp"].includes(type) || blob.size <= 0 || blob.size > 20 * 1024 * 1024) {
+        throw new Error("Generated images must be PNG, JPEG or WebP files of 20 MB or less.");
+      }
+      const name = `commercial-${Date.now()}.${extension}`;
+      const file = new File([blob], name, { type });
+      const metadata = await inspectMediaAssetMetadata(file);
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const assetId = await saveCharacterReferenceAsset(file, metadata, "commercial-reference");
+      controller.signal.throwIfAborted();
+      checkTarget();
+      const candidate = { assetId, name, signature: plan.signature };
+      setNodes((current) => current.map((item) => item.id === nodeId && isRecord(item.data.params)
+        ? { ...item, data: { ...item.data, params: { ...item.data.params,
+          candidate, candidateHistory: [...(Array.isArray(item.data.params.candidateHistory) ? item.data.params.candidateHistory : []), candidate] },
+          outputs: {}, status: "done", log: "" } }
+        : item));
+      cache.current.clear();
+    } catch (caught) {
+      const reason = (caught instanceof Error ? caught.message : "Could not generate the commercial image.")
+        .replace("Use Resume checking on the node.", "Check Atlas using the job ID before retrying.")
+        .replace("use Resume checking.", "check Atlas using the job ID before retrying.");
+      const message = generated ? `The image was generated but could not be saved to this node: ${reason}` : reason;
+      if ((projectSessionRef.current?.sessionKey ?? "local") === sessionKey
+        && activeWorkflowIdRef.current === workflowId && groupFlowRef.current?.getNode(nodeId)) {
+        patch(nodeId, { status: "error", log: message });
+      } else {
+        setStorageStatus("Unable to save commercial image");
+        setStorageError(message);
+      }
+    } finally {
+      if (started) {
+        abort.current = null;
+        runInProgress.current = false;
+        setIsRunning(false);
+      }
     }
   };
 
@@ -2962,7 +3435,7 @@ export default function Page() {
   };
 
   const sendCharacterSheet = async (nodeId: string, sourceUrl: string) => {
-    if (activeView === "storyboard2") throw new Error("Storyboard 2 characters are separate from the original Storyboard.");
+    if (activeView === "storyboard2") throw new Error("Storyboard characters are separate from the legacy storyboard.");
     const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
     const currentWorkflowId = activeWorkflowIdRef.current;
     const node = groupFlowRef.current?.getNodes().find((item) => item.id === nodeId);
@@ -3225,7 +3698,7 @@ export default function Page() {
     const activeId = activeWorkflowIdRef.current;
     const current = workflowsRef.current.find((item) => item.id === activeId && item.workspace === "storyboard2");
     if (!current) return;
-    if (!window.confirm("Start this Storyboard 2 workflow from scratch? Its canvas nodes and connections will be removed. Other workflows and saved media will be kept.")) return;
+    if (!window.confirm("Start this Storyboard workflow from scratch? Its canvas nodes and connections will be removed. Other workflows and saved media will be kept.")) return;
     const starter = createWorkflowNodes("storyboard2/script", registry, { x: 120, y: 80 });
     const reset: SavedWorkflow = { ...current, ...starter, groups: [], updatedAt: Date.now() };
     if (!persistWorkflowList(workflowsRef.current.map((item) => item.id === activeId ? reset : item), activeId)) return;
@@ -3235,7 +3708,7 @@ export default function Page() {
     setShowValidation(false);
     setValidationIssues([]);
     cache.current.clear();
-    setStorageStatus("Storyboard 2 reset; upload a script to begin");
+    setStorageStatus("Storyboard reset; upload a script to begin");
     setStorageError("");
   };
 
@@ -3391,16 +3864,22 @@ export default function Page() {
           </div>
           <ProjectFolderControl
             assets={projectMediaAssets}
+            workflowId={activeWorkflowId}
+            workflowNodes={nodes}
+            storyboard={storyboard}
+            characters={projectCharacters}
             onProjectMediaChange={refreshProjectMediaAssets}
             onProjectSessionChange={updateProjectSession}
             onBeforePackageExport={prepareProjectPackageExport}
+            onBeforeProjectSwitch={saveBeforeProjectSwitch}
+            switchingDisabled={isRunning || nodes.some((node) => node.data.status === "running")}
             projectSessionEpoch={projectSessionEpoch}
           />
           <button
             type="button"
             className="ff-toolbar-button ff-project-save-button"
             onClick={() => { void saveProjectNow().catch(() => {}); }}
-            disabled={!projectSession || !projectSessionReady || projectSaving
+            disabled={!projectSession || !projectSessionReady || projectSaving || isRunning
               || !registeredSaveHandlers.editor || !registeredSaveHandlers.compositor}
             title={projectSaveError || "Save workflow, storyboard, video editor, and compositor to the open project."}
             aria-describedby={projectSaveStatus ? "ff-project-save-status" : undefined}
@@ -3420,8 +3899,7 @@ export default function Page() {
         </div>
         <div className="ff-workflow-name">
           <nav className="ff-mode-tabs" aria-label="App workspace">
-            <button type="button" disabled={isRunning} aria-pressed={activeView === "storyboard"} onClick={() => openWorkspace("storyboard")}>Storyboard</button>
-            <button type="button" disabled={isRunning} aria-pressed={activeView === "storyboard2"} onClick={() => openWorkspace("storyboard2")}>Storyboard 2</button>
+            <button type="button" disabled={isRunning} aria-pressed={activeView === "storyboard2"} onClick={() => openWorkspace("storyboard2")}>Storyboard</button>
             <button type="button" disabled={isRunning} aria-pressed={activeView === "workflow"} onClick={() => openWorkspace("workflow")}>Workflow</button>
             <button type="button" disabled={isRunning} aria-pressed={activeView === "editor"} onClick={() => openWorkspace("editor")}>Video editor</button>
             <button type="button" disabled={isRunning} aria-pressed={activeView === "compositor"} onClick={() => openWorkspace("compositor")}>Compositor</button>
@@ -3469,6 +3947,7 @@ export default function Page() {
         </div>
         <div className="ff-toolbar-actions">
           <OllamaChat
+            key={`chat:${workflowSessionKey}`}
             promptContext={ollamaPromptContext}
             storyboardContext={ollamaStoryboardContext}
             workflowContext={ollamaWorkflowContext}
@@ -3476,16 +3955,10 @@ export default function Page() {
             onApplyPrompt={applyOllamaPrompt}
             onApplyStoryboardShot={applyOllamaStoryboardShot}
             onEndPromptHelp={endPromptHelp}
-            onClearStoryboard={() => {
-              if (activeView === "storyboard2") {
-                window.alert("Storyboard 2 is separate. Use Clear in the original Storyboard to clear it.");
-                return;
-              }
-              clearStoryboard();
-            }}
+            onClearStoryboard={activeView === "storyboard" ? clearStoryboard : undefined}
             onApplyStoryboard={(generatedStoryboard) => {
             if (activeView === "storyboard2") {
-              window.alert("Ollama storyboard responses apply to the original Storyboard, not Storyboard 2.");
+              window.alert("Ollama storyboard responses apply to the legacy storyboard, not this Storyboard workspace.");
               return false;
             }
             const shotCount = generatedStoryboard.scenes.reduce((count, scene) => count + scene.shots.length, 0);
@@ -3653,12 +4126,40 @@ export default function Page() {
         </div>
       </header>
 
+      {generationSaveError && (
+        <div className="ff-generation-save-error" role="alert">
+          <span>{generationSaveError}</span>
+          <button type="button" onClick={() => setGenerationSaveError("")}>Dismiss</button>
+        </div>
+      )}
       <div className={`ff-workflow-workspace${activeView === "storyboard2" ? " ff-storyboard2-workspace" : ""}${activeView === "workflow" || activeView === "storyboard2" ? "" : " ff-workspace-hidden"}`}>
       <aside className="ff-library">
+        {activeView === "workflow" && <nav className="ff-library-section" aria-label="Workflow sections">
+          <button type="button" className="ff-toolbar-button" aria-pressed={workflowSection === "builder"}
+            onClick={() => setWorkflowSection("builder")}>Workflow builder</button>
+          <button type="button" className="ff-toolbar-button" aria-pressed={workflowSection === "commercials"}
+            onClick={() => setWorkflowSection("commercials")}>Commercials</button>
+        </nav>}
+        {activeView === "workflow" && workflowSection === "commercials" ? <>
+          <div className="ff-library-heading"><span className="ff-overline">COMMERCIALS</span>
+            <h1>Advertising presets</h1>
+            <p>Add editable nodes to the current workflow. Generate and approve images before using them.</p>
+          </div>
+          <section className="ff-library-section">
+            {(["product", "character", "location"] as const).map((kind) =>
+              <button type="button" className="ff-node-card" key={kind} disabled={!storageReady || isRunning}
+                onClick={() => addCommercialPreset(kind)}>
+                <span className="ff-card-copy"><strong>{kind === "character" ? "Characters" : kind === "product" ? "Product" : "Location"}</strong>
+                  <span>{kind === "product" ? "Product photos and advertising shots" : "Main image and optional multi-view reference sheet"}</span>
+                </span><span className="ff-card-add" aria-hidden="true">+</span>
+              </button>)}
+          </section>
+          <div className="ff-library-footer">Connect approved character and location images to a product shot. Drag an approved image output to add a video node.</div>
+        </> : <>
         <div className="ff-library-heading">
           <span className="ff-overline">WORKFLOW BUILDER</span>
           <h1>Build your flow</h1>
-          <p>Choose a node to add it to your canvas.</p>
+          <p>Drag a node onto the canvas, or click to add it.</p>
         </div>
 
         <section className="ff-library-section">
@@ -3676,7 +4177,7 @@ export default function Page() {
               {group.types.map((type) => {
                 const def = registry[type];
                 return (
-                  <button className="ff-node-card" key={type} onClick={() => addNode(type)}>
+                  <button className="ff-node-card" key={type} onClick={() => addNode(type)} {...nodeDragProps(type)}>
                     <span className="ff-card-mark" aria-hidden="true">
                       {group.provider === "OpenAI" ? "O" : group.provider === "Google" ? "G" : "f"}
                     </span>
@@ -3710,11 +4211,7 @@ export default function Page() {
             {videoModelTypes.map((type) => {
               const def = registry[type];
               return (
-                <button className="ff-node-card" key={type} onClick={() => addNode(type, true)}
-                  onPointerDown={(event) => exampleDrag.onPointerDown(event, type, def.label)}
-                  onPointerMove={exampleDrag.onPointerMove} onPointerUp={exampleDrag.onPointerUp}
-                  onPointerCancel={exampleDrag.onPointerCancel} onLostPointerCapture={exampleDrag.onPointerCancel}
-                  onClickCapture={exampleDrag.onClickCapture} onDragStart={(event) => event.preventDefault()}>
+                <button className="ff-node-card" key={type} onClick={() => addNode(type, true)} {...nodeDragProps(type)}>
                   <span className="ff-card-mark" aria-hidden="true">▶</span>
                   <span className="ff-card-copy">
                     <strong>{def.label}</strong>
@@ -3749,68 +4246,68 @@ export default function Page() {
               <summary>{group.title}<span aria-hidden="true">⌄</span></summary>
               <div className="ff-utility-items">
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/script")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/script")} {...nodeDragProps("storyboard2/script", "Script upload")}>
                     <span>Script upload</span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/shot-breakdown")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/shot-breakdown")} {...nodeDragProps("storyboard2/shot-breakdown")}>
                     <span>Shot breakdown<small>Connect a script to plan shots and locations</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/character-review")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/character-review")} {...nodeDragProps("storyboard2/character-review")}>
                     <span>Character review<small>Connect both script outputs to review a cast</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-review")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-review")} {...nodeDragProps("storyboard2/location-review")}>
                     <span>Location review<small>Connect script and locations to review places</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-hero")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-hero")} {...nodeDragProps("storyboard2/location-hero", "Location image")}>
                     <span>Location image<small>Connect an approved location review</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-sheet")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-sheet")} {...nodeDragProps("storyboard2/location-sheet", "Location reference sheet")}>
                     <span>Location reference sheet<small>Connect an approved location image</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-video")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/location-video")} {...nodeDragProps("storyboard2/location-video", "360 location video")}>
                     <span>360 location video<small>Connect an approved location sheet</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/storyboard-sheet")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/storyboard-sheet")} {...nodeDragProps("storyboard2/storyboard-sheet", "Storyboard (legacy)")}>
                     <span>Storyboard (legacy)<small>For older workflows; use the first storyboard image to add the updated storyboard</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/hero")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/hero")} {...nodeDragProps("storyboard2/hero")}>
                     <span>Hero image<small>Connect an approved character review</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/reference-sheet")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/reference-sheet")} {...nodeDragProps("storyboard2/reference-sheet", "Character reference sheet")}>
                     <span>Character reference sheet<small>Connect an approved hero image</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {activeView === "storyboard2" && group.title === "Inputs" && (
-                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/turnaround-video")}>
+                  <button className="ff-utility-node" onClick={() => addNode("storyboard2/turnaround-video")} {...nodeDragProps("storyboard2/turnaround-video")}>
                     <span>360 turnaround video<small>Connect an approved reference sheet</small></span><span aria-hidden="true">+</span>
                   </button>
                 )}
                 {group.title === "VFX" && (
-                  <button className="ff-utility-node" onClick={addVfxRelightWorkflow}>
+                  <button className="ff-utility-node" onClick={() => addVfxRelightWorkflow()} {...nodeDragProps("__vfx-relight-workflow__", "Build VFX relighting workflow")}>
                     <span>Build VFX relighting workflow<small>Video → frame → lighting reference → refined video</small></span>
                     <span aria-hidden="true">+</span>
                   </button>
                 )}
                 {group.types.map((type) => (
-                  <button className="ff-utility-node" key={type} onClick={() => addNode(type)}>
+                  <button className="ff-utility-node" key={type} onClick={() => addNode(type)} {...nodeDragProps(type)}>
                     <span>
                       {registry[type].label}
                       {type === "input/prompt" && <small>Optional local Ollama prompt help</small>}
@@ -3828,9 +4325,10 @@ export default function Page() {
             ? "Some nodes are UI-only until API setup is complete."
             : "Drag nodes on the canvas to arrange your workflow."}
         </div>
+        </>}
       </aside>
 
-      <main className="ff-canvas" ref={groupCanvasRef} onWheelCapture={zoomWorkflowOnNodeWheel}>
+      <main className="ff-canvas" ref={groupCanvasRef}>
         <WorkflowRunContext.Provider value={{
           runNode,
           isRunning,
@@ -3848,8 +4346,21 @@ export default function Page() {
           generateStoryboard2Sheet,
           generateStoryboard2TurnaroundVideo,
           loadStoryboard2Hero,
+          saveStoryboardPanel: (file, width, height) => saveCharacterReferenceAsset(file,
+            { ...createUnknownMediaAssetMetadata(), width, height }, "storyboard-panel"),
           loadStoryboard2Video,
+          saveCommercialReference: async (file) => {
+            const sessionKey = projectSessionRef.current?.sessionKey ?? "local";
+            const workflowId = activeWorkflowIdRef.current;
+            const metadata = await inspectMediaAssetMetadata(file);
+            if ((projectSessionRef.current?.sessionKey ?? "local") !== sessionKey || activeWorkflowIdRef.current !== workflowId) {
+              throw new Error("The project or workflow changed while loading the reference photo.");
+            }
+            return saveCharacterReferenceAsset(file, metadata, "commercial-reference");
+          },
+          generateCommercialImage,
           projectKey: projectSession?.sessionKey ?? "local",
+          workflowKey: `${workflowSessionKey}:${activeWorkflowId}`,
           vertical: activeView === "storyboard2",
         }}>
         <ReactFlow
@@ -3908,9 +4419,9 @@ export default function Page() {
               && !deletedKlingIds.has(edge.target)
             ));
           }}
-          onConnect={onConnect} isValidConnection={isValidConnection}
-          colorMode={uiTheme === "light" ? "light" : "dark"} fitView
-          minZoom={activeView === "storyboard2" ? 0.2 : 0.5} zoomOnScroll deleteKeyCode={["Backspace", "Delete"]}
+          onConnect={onConnect} onConnectEnd={connectionMenu.onConnectEnd} isValidConnection={isValidConnection}
+          colorMode={uiTheme === "light" ? "light" : "dark"} fitView={fitInitialCanvas}
+          minZoom={CANVAS_MIN_ZOOM} maxZoom={CANVAS_MAX_ZOOM} zoomOnScroll deleteKeyCode={["Backspace", "Delete"]}
         >
           <Background gap={28} size={1} />
           <CanvasGroups key={activeWorkflowId} groups={groups} setGroups={setGroups} canvasRef={groupCanvasRef} active={activeView === "workflow" || activeView === "storyboard2"} />
@@ -3924,6 +4435,8 @@ export default function Page() {
             </div>
           )}
         </ReactFlow>
+        {connectionMenu.menu && <ConnectionNodeMenu menu={connectionMenu.menu} options={connectionChoices}
+          onChoose={addConnectedNode} onClose={connectionMenu.closeMenu} />}
         </WorkflowRunContext.Provider>
         {showValidation && validationIssues.length > 0 && (
           <section className="ff-validation-panel" aria-live="polite">
@@ -3974,14 +4487,14 @@ export default function Page() {
         key={`compositor:${projectSession?.sessionKey ?? "local"}`}
         hidden={activeView !== "compositor"}
         onSendFrameToWorkflow={addCompositorFrameToWorkflow}
-        sharedMediaAssets={projectMediaAssets}
+        sharedMediaAssets={scopedMediaAssets}
         projectSession={projectSession}
         projectSessionReady={projectSessionReady}
         onProjectMediaChange={refreshProjectMediaAssets}
         onProjectSessionChange={updateProjectSession}
         onRegisterSaveHandler={registerCompositorSaveHandler}
       />
-      <StoryboardTab storyboard={storyboard} characters={projectCharacters}
+      <StoryboardTab key={`storyboard:${workflowSessionKey}`} storyboard={storyboard} characters={projectCharacters}
         onChange={setStoryboard} onCharactersChange={setProjectCharacters}
         onSaveCharacterReference={saveCharacterReferenceAsset}
         onSendFrame={addStoryboardFrameToWorkflow}

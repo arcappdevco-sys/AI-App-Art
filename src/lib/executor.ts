@@ -2,6 +2,7 @@ import { registry } from "./registry";
 import { getLowSettingsProfile } from "./runModeLowSettings";
 import { formatCameraTrackGuide } from "./camera-guide";
 import { VFX_VIDEO_REFINE_NODE_TYPE } from "./vfx-relight";
+import { isCommercialType } from "./commercial";
 import type { Graph, NodeStatus } from "./types";
 
 type Outputs = Record<string, unknown>;
@@ -46,7 +47,7 @@ export function isEmptyOptionalOmniImage(graph: Graph, nodeId: string): boolean 
 }
 
 export async function runGraph(graph: Graph, o: RunOpts) {
-  const targets = (o.targetIds ?? graph.nodes.map((node) => node.id))
+  const targets = (o.targetIds ?? graph.nodes.filter((node) => !isCommercialType(node.type)).map((node) => node.id))
     .filter((id) => o.targetIds?.includes(id) || !isEmptyOptionalOmniImage(graph, id));
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const incoming = new Map<string, string[]>();
@@ -56,13 +57,14 @@ export async function runGraph(graph: Graph, o: RunOpts) {
     if (!byId.has(id)) throw new Error(`Cannot run unknown node: ${id}`);
     if (inScope.has(id)) return;
     inScope.add(id);
-    (incoming.get(id) ?? []).forEach(includeUpstream);
+    if (!isCommercialType(byId.get(id)!.type)) (incoming.get(id) ?? []).forEach(includeUpstream);
   };
   targets.forEach(includeUpstream);
 
   const scopedGraph: Graph = {
     nodes: graph.nodes.filter((node) => inScope.has(node.id)),
-    edges: graph.edges.filter((edge) => inScope.has(edge.source) && inScope.has(edge.target)),
+    edges: graph.edges.filter((edge) => inScope.has(edge.source) && inScope.has(edge.target)
+      && !isCommercialType(byId.get(edge.target)!.type)),
   };
   if (hasCycle(scopedGraph)) throw new Error("This graph has a loop. Remove the cycle and run again.");
 
@@ -83,7 +85,7 @@ export async function runGraph(graph: Graph, o: RunOpts) {
 
       const inputs: Outputs = {};
       try {
-        for (const e of scopedGraph.edges.filter((e) => e.target === id)) {
+        for (const e of scopedGraph.edges.filter((e) => e.target === id && !isCommercialType(node.type))) {
           const source = byId.get(e.source);
           if (node.type === "video/google-omni"
             && ["last_image", "reference_images"].includes(e.targetHandle)

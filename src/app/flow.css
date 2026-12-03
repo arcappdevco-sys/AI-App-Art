@@ -38,6 +38,31 @@
   --audio-block-text: #e0f6eb;
 }
 
+.ff-connection-menu {
+  position: fixed;
+  z-index: 1000;
+  width: 280px;
+  max-height: min(312px, calc(100vh - 16px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel-raised);
+  color: var(--text);
+  box-shadow: 0 10px 32px #0008;
+}
+.ff-connection-menu-heading { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; }
+.ff-connection-menu-heading button { border: 0; background: transparent; color: var(--text); font-size: 20px; cursor: pointer; }
+.ff-connection-menu-options { overflow-y: auto; padding: 0 5px 5px; }
+.ff-connection-menu-options button {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px;
+  border: 0; border-radius: 5px; text-align: left; background: transparent; color: var(--text); cursor: pointer;
+}
+.ff-connection-menu-options button:hover, .ff-connection-menu-options button:focus-visible { background: var(--surface-hover-raised); }
+.ff-connection-menu-options small, .ff-connection-menu p { color: var(--muted); }
+.ff-connection-menu p { margin: 0; padding: 0 12px 12px; }
+
 .ff-app[data-button-color="violet"] {
   --button-bg: #8d5ed1;
   --button-hover: #a174e3;
@@ -670,6 +695,27 @@ body {
 
 .ff-project-save-status[role="alert"] {
   color: #ef9b84;
+}
+
+.ff-generation-save-error {
+  position: fixed;
+  z-index: 20;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 14px;
+  border: 1px solid #d87c66;
+  border-radius: 8px;
+  background: var(--panel-raised);
+  color: var(--text);
+  box-shadow: 0 4px 20px #0008;
+}
+
+.ff-generation-save-error button {
+  flex: none;
 }
 
 .ff-open {
@@ -1361,6 +1407,76 @@ body {
 .ff-storyboard-review-list {
   max-height: 560px;
   overflow: auto;
+}
+
+.ff-panel-splitter-node {
+  width: 620px;
+}
+.ff-panel-canvas {
+  position: relative;
+  width: 100%;
+  line-height: 0;
+  user-select: none;
+}
+.ff-panel-canvas img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.ff-panel-box {
+  position: absolute;
+  border: 2px solid #48b9ff;
+  box-sizing: border-box;
+  cursor: move;
+  touch-action: none;
+}
+.ff-panel-box-selected {
+  border-color: #ffce52;
+  z-index: 1;
+}
+.ff-panel-box span {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 2px 4px;
+  background: #101824;
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+}
+.ff-panel-resize {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 12px;
+  height: 12px;
+  background: #ffce52;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+.ff-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 6px 0;
+}
+.ff-panel-actions .ff-node-run {
+  width: auto;
+  flex: 1 1 auto;
+}
+.ff-panel-fields {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+.ff-panel-fields label {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+}
+.ff-panel-fields input {
+  width: 100%;
+  min-width: 0;
 }
 
 .ff-storyboard-review-character .ff-node-hint {

@@ -1,4 +1,5 @@
 import { registry } from "./registry";
+import { isCommercialType } from "./commercial";
 import { KLING_MODELS, KLING_TASKS } from "./kling";
 import { normalizeOmniParams, OMNI_MODELS, OMNI_TASKS } from "./omni";
 import { SEEDANCE_MODELS } from "./seedance";
@@ -146,9 +147,9 @@ export function validateWorkflow(graph: Graph, targetIds?: string[]): WorkflowVa
     const node = nodesById.get(id);
     if (!node || inScope.has(id)) return;
     inScope.add(id);
-    for (const edge of incoming.get(id) ?? []) addUpstream(edge.source);
+    if (!isCommercialType(node.type)) for (const edge of incoming.get(id) ?? []) addUpstream(edge.source);
   };
-  const targets = targetIds ?? graph.nodes.map((node) => node.id);
+  const targets = targetIds ?? graph.nodes.filter((node) => !isCommercialType(node.type)).map((node) => node.id);
   targets.forEach(addUpstream);
 
   const addIssue = (severity: WorkflowValidationIssue["severity"], node: GraphNode | undefined, message: string) => {
@@ -164,7 +165,8 @@ export function validateWorkflow(graph: Graph, targetIds?: string[]): WorkflowVa
   }
   const scopedGraph: Graph = {
     nodes: graph.nodes.filter((node) => inScope.has(node.id)),
-    edges: graph.edges.filter((edge) => inScope.has(edge.source) && inScope.has(edge.target)),
+    edges: graph.edges.filter((edge) => inScope.has(edge.source) && inScope.has(edge.target)
+      && !isCommercialType(nodesById.get(edge.target)!.type)),
   };
   if (hasCycle(scopedGraph)) addIssue("error", undefined, "This workflow contains a loop. Remove the cycle before running.");
 
@@ -176,6 +178,7 @@ export function validateWorkflow(graph: Graph, targetIds?: string[]): WorkflowVa
       addIssue("error", target, "A connection references a missing node.");
       continue;
     }
+    if (isCommercialType(target.type)) continue;
     const sourcePort = registry[source.type]?.outputs[edge.sourceHandle];
     const targetDefinition = registry[target.type];
     const targetPort = targetDefinition?.inputs[edge.targetHandle];
@@ -200,6 +203,9 @@ export function validateWorkflow(graph: Graph, targetIds?: string[]): WorkflowVa
     }
     if (definition.integration === "pending") {
       addIssue("error", node, "This model is not connected to a generation API yet.");
+    }
+    if (isCommercialType(node.type) && !String(node.params.resolvedCommercialImage ?? "").trim()) {
+      addIssue("error", node, "Generate and approve an available commercial image before using it.");
     }
 
     const nodeEdges = incoming.get(id) ?? [];

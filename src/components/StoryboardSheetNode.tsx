@@ -74,7 +74,7 @@ export function StoryboardSheetImageNode({ id, params, loadFile, projectKey, run
 }) {
   const [downloadError, setDownloadError] = useState("");
   const [actionError, setActionError] = useState("");
-  const { getNode, getNodes, addNodes, addEdges, fitView } = useReactFlow();
+  const { getNode, getNodes, addNodes, addEdges, updateNodeData, fitView } = useReactFlow();
   const edges = useEdges();
   const boardEdge = edges.find((edge) => edge.target === id && edge.targetHandle === "storyboard");
   const scriptEdge = edges.find((edge) => edge.target === boardEdge?.source && edge.targetHandle === "script");
@@ -126,6 +126,29 @@ export function StoryboardSheetImageNode({ id, params, loadFile, projectKey, run
       setActionError(caught instanceof Error ? caught.message : "Could not create the next node.");
     }
   };
+  const openSplitter = () => {
+    try {
+      const current = getNode(id);
+      if (!current || !isRecord(current.data.params)) throw new Error("Storyboard image not found.");
+      const existing = edges.find((edge) => edge.source === id && edge.sourceHandle === "image" && edge.targetHandle === "image"
+        && getNode(edge.target)?.data.type === "storyboard2/panel-splitter");
+      if (existing) {
+        void fitView({ nodes: [{ id: existing.target }], padding: 0.2, duration: 300 });
+        return;
+      }
+      const bottom = Math.max(...getNodes().map((node) => node.position.y + (node.measured?.height ?? node.height ?? 500)));
+      const position = availableStoryboardPosition(getNodes(), { x: current.position.x, y: bottom + 100 });
+      const node = createWorkflowNodes("storyboard2/panel-splitter", registry, position).nodes[0];
+      if (!node) throw new Error("Could not create the panel splitter.");
+      updateNodeData(id, { params: { ...current.data.params, autoPanelSplitterHandled: true } });
+      addNodes(node);
+      addEdges({ id: `${id}-${node.id}-image`, source: id, sourceHandle: "image", target: node.id, targetHandle: "image" });
+      setActionError("");
+      window.requestAnimationFrame(() => { void fitView({ nodes: [{ id: node.id }], padding: 0.2, duration: 300 }); });
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "Could not open the panel splitter.");
+    }
+  };
   let asset;
   let error = "";
   try { asset = parseHeroAsset(params.asset); } catch (caught) {
@@ -148,6 +171,10 @@ export function StoryboardSheetImageNode({ id, params, loadFile, projectKey, run
     }}>Download image</button></div>}
     {error && <div className="ff-node-warning" role="alert">{error}</div>}
     {downloadError && <div className="ff-node-warning" role="alert">{downloadError}</div>}
+    {params.stage === "updated" && <div className="ff-param">
+      <button type="button" className="ff-node-run nodrag" disabled={running} onClick={openSplitter}>Add / open panel splitter</button>
+    </div>}
+    {!first && actionError && <div className="ff-node-warning" role="alert">{actionError}</div>}
     {first && <>
       <div className="ff-node-hint">Analyze the script to develop characters and locations. Their images will use this storyboard as a visual reference.</div>
       <div className="ff-param"><button type="button" className="ff-node-run nodrag" disabled={running || !scriptEdge?.source}

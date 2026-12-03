@@ -37,9 +37,12 @@ import StoryboardHeroNode from "@/components/StoryboardHeroNode";
 import StoryboardFramesNode from "@/components/StoryboardFramesNode";
 import StoryboardShotNode from "@/components/StoryboardShotNode";
 import { StoryboardSheetNode, StoryboardSheetImageNode } from "@/components/StoryboardSheetNode";
+import StoryboardPanelSplitterNode from "@/components/StoryboardPanelSplitterNode";
 import StoryboardReferenceSheetNode from "@/components/StoryboardReferenceSheetNode";
 import StoryboardTurnaroundVideoNode from "@/components/StoryboardTurnaroundVideoNode";
 import { WorkflowPortContext, verticalPortOffset } from "@/components/WorkflowPortContext";
+import CommercialNode from "@/components/CommercialNode";
+import { isCommercialType } from "@/lib/commercial";
 
 export const WorkflowRunContext = createContext<{
   runNode: (nodeId: string) => void;
@@ -58,8 +61,12 @@ export const WorkflowRunContext = createContext<{
   generateStoryboard2Sheet: (nodeId: string) => Promise<void>;
   generateStoryboard2TurnaroundVideo: (nodeId: string) => Promise<void>;
   loadStoryboard2Hero: (assetId: string) => Promise<File>;
+  saveStoryboardPanel: (file: File, width: number, height: number) => Promise<string>;
   loadStoryboard2Video: (assetId: string) => Promise<File>;
+  saveCommercialReference: (file: File) => Promise<string>;
+  generateCommercialImage: (nodeId: string) => Promise<void>;
   projectKey: string;
+  workflowKey: string;
   vertical: boolean;
 } | null>(null);
 
@@ -374,6 +381,12 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
   const displayedOutputs: Record<string, unknown> = isPreviewNode && atlasVideo
     ? { media: previewVideo }
     : d.outputs ?? {};
+  if (typeof d.type === "string" && isCommercialType(d.type) && runControl) {
+    return <CommercialNode id={id} type={d.type} params={d.params} running={runControl.isRunning}
+      log={typeof d.log === "string" ? d.log : ""} projectKey={runControl.projectKey}
+      loadReference={runControl.loadStoryboard2Hero} saveReference={runControl.saveCommercialReference}
+      generate={runControl.generateCommercialImage} />;
+  }
   if (d.type === "storyboard2/script") {
     return <StoryboardScriptNode id={id} params={d.params} running={Boolean(runControl?.isRunning)}
       onAnalyze={(nodeId, locationsOnly) => runControl?.analyzeStoryboardScript(nodeId, locationsOnly)}
@@ -411,6 +424,11 @@ export default function WorkflowNode({ id, data, selected }: NodeProps) {
   if (d.type === "storyboard2/storyboard-image" && runControl) {
     return <StoryboardSheetImageNode id={id} params={d.params} loadFile={runControl.loadStoryboard2Hero} projectKey={runControl.projectKey}
       running={runControl.isRunning} onAnalyze={runControl.analyzeStoryboardScript} />;
+  }
+  if (d.type === "storyboard2/panel-splitter" && runControl) {
+    return <StoryboardPanelSplitterNode id={id} params={d.params} running={runControl.isRunning}
+      loadFile={runControl.loadStoryboard2Hero} savePanel={runControl.saveStoryboardPanel}
+      projectKey={runControl.workflowKey} openEditor={runControl.openEditor} />;
   }
   if (["storyboard2/hero", "storyboard2/location-hero"].includes(d.type) && runControl) {
     return <StoryboardHeroNode id={id} params={d.params} running={runControl.isRunning}

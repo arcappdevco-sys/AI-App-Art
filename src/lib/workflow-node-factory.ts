@@ -318,6 +318,20 @@ export function createWorkflowNodes(
   return { nodes, edges };
 }
 
+export function createCommercialPresetWorkflow(
+  kind: "product" | "character" | "location",
+  definitions: Record<string, NodeDef>,
+  position: { x: number; y: number },
+): { nodes: Node[]; edges: Edge[] } {
+  const main = createWorkflowNodes(`commercial/${kind}`, definitions, position).nodes[0];
+  if (kind === "product") return { nodes: [main], edges: [] };
+  const sheet = createWorkflowNodes("commercial/sheet", definitions, { x: position.x + 450, y: position.y }).nodes[0];
+  sheet.data = { ...sheet.data, params: { ...(isRecord(sheet.data.params) ? sheet.data.params : {}), kind } };
+  return { nodes: [main, sheet], edges: [{
+    id: `${main.id}-${sheet.id}`, source: main.id, sourceHandle: "image", target: sheet.id, targetHandle: "hero",
+  }] };
+}
+
 export function availableStoryboardPosition(nodes: Node[], preferred: { x: number; y: number }) {
   const width = 360;
   const height = 600;

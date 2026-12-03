@@ -26,23 +26,8 @@ export async function loadCharacterReferenceFile(
   assetId: string,
   projectSession: ProjectFolderSession | null,
 ): Promise<File> {
-  let file: File;
   if (projectSession) {
-    try {
-      file = await readProjectMediaAssetFile(
-        projectSession.handle,
-        projectSession.projectId,
-        assetId,
-      );
-    } catch (projectError) {
-      try {
-        file = await loadProjectMediaFile(assetId);
-      } catch {
-        throw projectError;
-      }
-    }
-  } else {
-    file = await loadProjectMediaFile(assetId);
+    return readProjectMediaAssetFile(projectSession.handle, projectSession.projectId, assetId);
   }
-  return file;
+  return loadProjectMediaFile(assetId);
 }

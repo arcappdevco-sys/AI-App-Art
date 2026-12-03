@@ -625,7 +625,7 @@ export default function VideoEditor({
           : await loadVideoEditorState();
         if (!saved) {
           if (!cancelled) {
-            setPersistenceStatus("Saved on this device");
+            setPersistenceStatus(projectId ? "New project editor" : "Saved on this device");
             setPersistenceReady(true);
           }
           return;
@@ -772,7 +772,9 @@ export default function VideoEditor({
       const failures: string[] = [];
       await Promise.all([...staleAssets].map(async ([assetId, asset]) => {
         try {
-          const file = await loadProjectMediaFile(assetId, asset.projectAssetRevision);
+          const file = projectHandle && projectId
+            ? await readProjectMediaAssetFile(projectHandle, projectId, assetId)
+            : await loadProjectMediaFile(assetId, asset.projectAssetRevision);
           const preview = await createSharedVideoPreview(file);
           createdUrls.add(preview.src);
           let waveform: number[] | null = null;
@@ -859,7 +861,7 @@ export default function VideoEditor({
       active = false;
       createdUrls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [assets, persistenceReady, recordHistory]);
+  }, [assets, persistenceReady, projectHandle, projectId, recordHistory]);
 
   const createStoredEditorState = useCallback((): StoredVideoEditorState => ({
       version: 4,
@@ -1614,7 +1616,9 @@ export default function VideoEditor({
     try {
       const prepared = asset.projectAssetId
         ? await (async () => {
-          const file = await loadProjectMediaFile(asset.projectAssetId!, asset.projectAssetRevision);
+          const file = projectHandle && projectId
+            ? await readProjectMediaAssetFile(projectHandle, projectId, asset.projectAssetId!)
+            : await loadProjectMediaFile(asset.projectAssetId!, asset.projectAssetRevision);
           const src = URL.createObjectURL(file);
           return { file, src, ownedUrl: src };
         })()
@@ -2324,9 +2328,24 @@ export default function VideoEditor({
     }));
   }, []);
 
-  useEffect(() => registerEditorUploadBridge(async (file) => {
-    if (!(await addUploads(file, true)).length) throw new Error("The editor accepts image and video files only.");
-  }, focusUploads), [addUploads, focusUploads]);
+  useEffect(() => {
+    if (!persistenceReady) return;
+    let active = true;
+    const unregister = registerEditorUploadBridge(async (file) => {
+      if (!(await addUploads(file, true)).length) throw new Error("The editor accepts image and video files only.");
+    }, focusUploads, async (file, assetId) => {
+      if (!file.type.startsWith("image/") || !assetId) throw new Error("A saved image is required.");
+      const metadata = await inspectMediaAssetMetadata(file);
+      if (!active) throw new Error("The video editor changed. Please try again.");
+      const asset: VideoAsset = {
+        id: `upload-${crypto.randomUUID()}`, name: file.name, src: URL.createObjectURL(file),
+        file, mediaId: assetId, projectAssetId: assetId, metadata,
+      };
+      recordHistory();
+      setUploadedAssets((current) => [...current, asset]);
+    });
+    return () => { active = false; unregister(); };
+  }, [addUploads, focusUploads, persistenceReady, recordHistory]);
 
   const getClipOffset = (id: string) => {
     return getClipTimelineOffset(clips, transitions, id);

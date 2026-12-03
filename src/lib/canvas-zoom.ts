@@ -1,6 +1,9 @@
 export type CanvasViewport = { x: number; y: number; zoom: number };
 export type CanvasPoint = { x: number; y: number };
 
+export const CANVAS_MIN_ZOOM = 0.001;
+export const CANVAS_MAX_ZOOM = 2;
+
 export function zoomCanvasAtPoint(
   viewport: CanvasViewport,
   point: CanvasPoint,

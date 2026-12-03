@@ -371,7 +371,7 @@ export default function Flux3VideoNodeControls({ nodeId, nodeData, workflowRunni
           if (!outputs.length) throw new Error("Atlas completed the generation without returning a video URL.");
           setVideoParams({ last_status: status, last_output_urls: outputs });
           if (getNode(nodeId)) updateNodeData(nodeId, { outputs: { video: outputs[0] } });
-          setVideoState("Completed", "Download it if you want to keep it.", "done");
+          setVideoState("Completed", "Open a project to save generated media automatically.", "done");
           return;
         }
         if (status === "failed") {

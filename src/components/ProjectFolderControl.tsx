@@ -20,7 +20,7 @@ import {
   type ProjectFolderSession,
 } from "@/lib/project-folder-storage";
 import type { ProjectManifest } from "@/lib/project-manifest";
-import type { ProjectMediaAsset } from "@/lib/project-media";
+import { collectWorkflowMedia, type ProjectMediaAsset } from "@/lib/project-media";
 import {
   deleteProjectMediaAsset,
   getProjectMediaStorageUsage,
@@ -43,9 +43,15 @@ function formatMediaBytes(bytes: number): string {
 
 type ProjectFolderControlProps = {
   assets: ProjectMediaAsset[];
+  workflowId: string;
+  workflowNodes: readonly { id: string; data: unknown }[];
+  storyboard: unknown;
+  characters: unknown;
   onProjectMediaChange: () => Promise<void>;
   onProjectSessionChange: (session: ProjectFolderSession | null) => void;
   onBeforePackageExport: () => Promise<void>;
+  onBeforeProjectSwitch: () => Promise<void>;
+  switchingDisabled: boolean;
   projectSessionEpoch: number;
 };
 
@@ -94,9 +100,15 @@ async function repairAndRestoreProjectMedia(
 
 export default function ProjectFolderControl({
   assets,
+  workflowId,
+  workflowNodes,
+  storyboard,
+  characters,
   onProjectMediaChange,
   onProjectSessionChange,
   onBeforePackageExport,
+  onBeforeProjectSwitch,
+  switchingDisabled,
   projectSessionEpoch,
 }: ProjectFolderControlProps) {
   const [manifest, setManifest] = useState<ProjectManifest | null>(null);
@@ -111,6 +123,8 @@ export default function ProjectFolderControl({
   const [selectedRelinkPaths, setSelectedRelinkPaths] = useState<Record<string, string>>({});
   const [relinkAssetId, setRelinkAssetId] = useState("");
   const [activeSession, setActiveSession] = useState<ProjectFolderSession | null>(null);
+  const activeSessionRef = useRef<ProjectFolderSession | null>(null);
+  useEffect(() => { activeSessionRef.current = activeSession; }, [activeSession]);
   const [storageUsage, setStorageUsage] = useState<ProjectMediaStorageUsage | null>(null);
   const [storageUsageError, setStorageUsageError] = useState("");
   const packageInputRef = useRef<HTMLInputElement>(null);
@@ -212,6 +226,7 @@ export default function ProjectFolderControl({
     setError("");
     try {
       const selectedFolder = await chooseProjectFolder();
+      await onBeforeProjectSwitch();
       const handle = await findProjectFolderRoot(selectedFolder);
       const result = await readOrCreateProjectManifest(handle);
       const inspection = await repairAndRestoreProjectMedia(handle, result.manifest);
@@ -243,6 +258,69 @@ export default function ProjectFolderControl({
   };
 
   const addSelectedMedia = async () => {
+    if (selectedAssetId === "__all_workflow_media__") {
+      if (!manifest || !activeSession) return;
+      setBusyAction("copying");
+      setError("");
+      const failures: string[] = [];
+      let copied = 0;
+      try {
+        const session = activeSession;
+        const selected = collectWorkflowMedia(workflowId, workflowNodes, storyboard, characters, assets,
+          manifest.assets.map((asset) => asset.id));
+        failures.push(...selected.missingIds.map((id) => `Media "${id}" is not available in browser storage or the project.`));
+        const selectedIds = new Set(selected.assets.map((asset) => asset.id));
+        for (const id of selected.projectAssetIds) {
+          if (selectedIds.has(id)) continue;
+          const entry = manifest.assets.find((asset) => asset.id === id);
+          if (!entry) continue;
+          try {
+            await readProjectMediaFile(session.handle, entry);
+          } catch (caught) {
+            failures.push(`${entry.name}: ${caught instanceof Error ? caught.message : "Could not read project media."}`);
+          }
+        }
+        for (const asset of selected.assets) {
+          try {
+            if (activeSessionRef.current?.sessionKey !== session.sessionKey) {
+              throw new Error("The project changed while copying media.");
+            }
+            const beforeLoad = await readOrCreateProjectManifest(session.handle);
+            if (beforeLoad.manifest.id !== session.projectId) throw new Error("The selected project folder changed.");
+            const existing = beforeLoad.manifest.assets.find((entry) => entry.id === asset.id);
+            if (existing) {
+              await readProjectMediaFile(session.handle, existing);
+              continue;
+            }
+            const file = await loadProjectMediaFile(asset.id, asset.revision);
+            if (activeSessionRef.current?.sessionKey !== session.sessionKey) {
+              throw new Error("The project changed while copying media.");
+            }
+            const latest = await readOrCreateProjectManifest(session.handle);
+            if (latest.manifest.id !== session.projectId) throw new Error("The selected project folder changed.");
+            const addedDuringLoad = latest.manifest.assets.find((entry) => entry.id === asset.id);
+            if (addedDuringLoad) {
+              await readProjectMediaFile(session.handle, addedDuringLoad);
+              continue;
+            }
+            const updated = await addMediaToProjectFolder(session.handle, latest.manifest, asset, file);
+            copied += 1;
+            if (activeSessionRef.current?.sessionKey === session.sessionKey) setManifest(updated);
+          } catch (caught) {
+            failures.push(`${asset.name}: ${caught instanceof Error ? caught.message : "Could not copy media."}`);
+          }
+        }
+        await onProjectMediaChange();
+        setSelectedAssetId("");
+        setStatus(`Copied ${copied} workflow media file(s) to the project.${failures.length ? ` ${failures.length} could not be copied.` : ""}`);
+        if (failures.length) setError(failures.join(" "));
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Could not copy workflow media.");
+      } finally {
+        setBusyAction(null);
+      }
+      return;
+    }
     const asset = assets.find((candidate) => candidate.id === selectedAssetId);
     if (!manifest || !asset) return;
     setBusyAction("copying");
@@ -337,6 +415,7 @@ export default function ProjectFolderControl({
     setError("");
     setStatus("Importing project package…");
     try {
+      await onBeforeProjectSwitch();
       const handle = await importProjectPackageToStorage(packageFile);
       const { manifest: importedManifest } = await readOrCreateProjectManifest(handle);
       const inspection = await repairAndRestoreProjectMedia(handle, importedManifest);
@@ -504,7 +583,7 @@ export default function ProjectFolderControl({
             type="button"
             className="ff-toolbar-button"
             onClick={() => void openProjectFolder()}
-            disabled={busy}
+            disabled={busy || switchingDisabled}
             title={manifest
               ? `Current project: ${manifest.name}\nThe browser hides the full folder path.`
               : "Open a project folder or select a backup folder to restore it."}
@@ -536,7 +615,7 @@ export default function ProjectFolderControl({
             type="button"
             className="ff-toolbar-button"
             onClick={() => packageInputRef.current?.click()}
-            disabled={busy}
+            disabled={busy || switchingDisabled}
             title="Open a portable project package. Its workflow, storyboard, editor/compositor state, and media are restored on this browser."
           >
             {busyAction === "importing-package" ? "Importing package…" : "Open project package (.zip)"}
@@ -649,11 +728,12 @@ export default function ProjectFolderControl({
                 aria-label="Media to copy into project"
                 value={selectedAssetId}
                 onChange={(event) => setSelectedAssetId(event.target.value)}
-                disabled={busy || availableAssets.length === 0}
+                disabled={busy}
               >
                 <option value="">
                   {availableAssets.length ? "Select media…" : assets.length ? "No local media available" : "No media available"}
                 </option>
+                <option value="__all_workflow_media__">All media in current workflow</option>
                 {availableAssets.map((asset) => (
                   <option key={asset.id} value={asset.id}>{asset.name}</option>
                 ))}

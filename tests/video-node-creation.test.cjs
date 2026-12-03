@@ -13,6 +13,9 @@ const lib = (name) => require(path.join(__dirname, "..", "src", "lib", `${name}.
 const { registry } = lib("registry");
 const { runGraph } = lib("executor");
 const { validateWorkflow } = lib("workflow-validation");
+const { storyboardConnectionCompatible } = lib("storyboard-connection-compatibility");
+const { commercialPlan, commercialPrompt, commercialRequest } = lib("commercial");
+const { collectWorkflowMedia } = lib("project-media");
 const { normalizeShotBreakdown, savedShotBreakdown, verifyNumberedShots } = lib("storyboard2-shot-breakdown");
 const {
   approvedCharacterOutput,
@@ -55,6 +58,7 @@ const {
   createFirstLastFrameWorkflowNodes,
   createImageToVideoWorkflowNodes,
   createWorkflowNodes,
+  createCommercialPresetWorkflow,
   availableStoryboardPosition,
   createCharacterSheetWorkflowNodes,
   getFirstLastFrameModelOptions,
@@ -62,6 +66,104 @@ const {
   getStoryboardVideoParamOverrides,
   videoModelTypes,
 } = lib("workflow-node-factory");
+
+test("commercial presets create editable main images and correctly linked optional sheets", () => {
+  for (const kind of ["character", "location"]) {
+    const graph = createCommercialPresetWorkflow(kind, registry, { x: 10, y: 20 });
+    assert.equal(graph.nodes.length, 2);
+    assert.equal(graph.nodes[0].data.type, `commercial/${kind}`);
+    assert.equal(graph.nodes[1].data.params.kind, kind);
+    assert.deepEqual([graph.edges[0].source, graph.edges[0].sourceHandle, graph.edges[0].target, graph.edges[0].targetHandle],
+      [graph.nodes[0].id, "image", graph.nodes[1].id, "hero"]);
+  }
+  const product = createCommercialPresetWorkflow("product", registry, { x: 0, y: 0 });
+  assert.equal(product.nodes.length, 1);
+  assert.equal(product.nodes[0].data.type, "commercial/product");
+  assert.equal(product.edges.length, 0);
+});
+
+test("commercial models enforce reference limits and explicit text-only consent", () => {
+  assert.throws(() => commercialRequest("openai-sunburst", "ad", ["photo"], false), /cannot use reference photos/i);
+  assert.deepEqual(commercialRequest("openai-sunburst", "ad", ["photo"], true).inputs, { prompt: "ad" });
+  assert.throws(() => commercialRequest("gemini-2.5-flash-image", "ad", ["1", "2", "3", "4"], false), /up to 3/);
+  assert.equal(commercialRequest("gemini-3.1-flash-image", "ad", ["1", "2", "3", "4"], false).inputs.image4, "4");
+  const flux = commercialRequest("black-forest-labs/flux-3/text-to-image", "ad", ["1", "2"], false);
+  assert.equal(flux.params.task, "edit");
+  assert.deepEqual(flux.inputs.reference_images, ["1", "2"]);
+  assert.throws(() => commercialRequest("black-forest-labs/flux-3/text-to-image", "ad", Array(11).fill("x"), false), /up to 10/);
+});
+
+test("commercial product shots and reference plans require approved compatible assets", () => {
+  for (const shot of ["studio", "setting", "character", "detail"]) {
+    assert.match(commercialPrompt("commercial/product", "A bottle", shot), /packaging, logos and label/);
+  }
+  assert.throws(() => commercialPrompt("commercial/product", "A bottle", "toString"), /supported product shot/);
+  const product = { id: "p", data: { type: "commercial/product", params: {
+    model: "gemini-2.5-flash-image", description: "A bottle", shot: "character", references: [{ assetId: "product" }],
+  } } };
+  const character = { id: "c", data: { type: "commercial/character", params: { approved: { assetId: "character" } } } };
+  const edge = { source: "c", sourceHandle: "image", target: "p", targetHandle: "character" };
+  assert.deepEqual(commercialPlan(product, [product, character], [edge]).assetIds, ["product", "character"]);
+  assert.throws(() => commercialPlan(product, [product, character], [{ ...edge, targetHandle: "location" }]), /invalid/);
+  assert.throws(() => commercialPlan(product, [product, { ...character, data: { ...character.data, params: {} } }], [edge]), /Approve/);
+  assert.throws(() => commercialPlan(product, [product, character], []), /character image/);
+  const sheet = { id: "s", data: { type: "commercial/sheet", params: {
+    model: "gemini-2.5-flash-image", kind: "location",
+  } } };
+  assert.throws(() => commercialPlan(sheet, [sheet, character], [{ ...edge, target: "s", targetHandle: "hero" }]), /invalid/);
+});
+
+test("commercial approvals are execution boundaries, including full workflow runs", async () => {
+  const graph = {
+    nodes: [
+      { id: "character", type: "commercial/character", params: {} },
+      { id: "product", type: "commercial/product", params: { resolvedCommercialImage: "approved-image" } },
+      { id: "sheet", type: "commercial/sheet", params: {} },
+      { id: "preview", type: "output/preview", params: {} },
+    ],
+    edges: [
+      { source: "character", sourceHandle: "image", target: "product", targetHandle: "character" },
+      { source: "character", sourceHandle: "image", target: "sheet", targetHandle: "hero" },
+      { source: "product", sourceHandle: "image", target: "preview", targetHandle: "media" },
+    ],
+  };
+  for (const targetIds of [["preview"], undefined]) {
+    const statuses = [];
+    const outputs = {};
+    assert.equal(validateWorkflow(graph, targetIds).filter((issue) => issue.severity === "error").length, 0);
+    await runGraph(graph, { targetIds, cache: new Map(), onStatus: (id) => statuses.push(id),
+      onOutput: (id, value) => { outputs[id] = value; } });
+    assert.equal(outputs.preview.media, "approved-image");
+    assert.ok(!statuses.includes("character") && !statuses.includes("sheet"));
+  }
+  const missing = { ...graph, nodes: graph.nodes.map((node) => node.id === "product" ? { ...node, params: {} } : node) };
+  assert.match(validateWorkflow(missing, ["preview"]).find((issue) => issue.severity === "error").message, /approve/i);
+});
+
+test("commercial references and previous generations are collected with workflow media", () => {
+  const ids = ["product-photo", "old-candidate", "current-candidate", "approved"];
+  const assets = ids.map((id) => ({ id, name: id, mediaKind: "image", mimeType: "image/png",
+    source: { kind: "storage", storageKey: id }, metadata: {} }));
+  const nodes = [{ id: "p", data: { params: {
+    references: [{ assetId: ids[0] }], candidateHistory: [{ assetId: ids[1] }, { assetId: ids[2] }],
+    candidate: { assetId: ids[2] }, approved: { assetId: ids[3] },
+  } } }];
+  const collected = collectWorkflowMedia("workflow", nodes, {}, [], assets, []);
+  assert.deepEqual(collected.assets.map((item) => item.id), ids);
+  assert.deepEqual(collected.missingIds, []);
+});
+
+test("storyboard connection suggestions distinguish script, character and location data", () => {
+  assert.equal(storyboardConnectionCompatible("storyboard2/script", "script", "storyboard2/shot-breakdown", "script"), true);
+  assert.equal(storyboardConnectionCompatible("storyboard2/script", "script", "storyboard2/character-review", "characters"), false);
+  assert.equal(storyboardConnectionCompatible("storyboard2/script", "characters", "storyboard2/character-review", "characters"), true);
+  assert.equal(storyboardConnectionCompatible("storyboard2/character-review", "characters", "storyboard2/hero", "characters"), true);
+  assert.equal(storyboardConnectionCompatible("storyboard2/script", "characters", "storyboard2/hero", "characters"), false);
+  assert.equal(storyboardConnectionCompatible("storyboard2/location-hero", "image", "storyboard2/reference-sheet", "hero"), false);
+  assert.equal(storyboardConnectionCompatible("storyboard2/location-hero", "image", "storyboard2/location-sheet", "hero"), true);
+  assert.equal(storyboardConnectionCompatible("input/image", "image", "storyboard2/panel-splitter", "image"), false);
+  assert.equal(storyboardConnectionCompatible("input/image", "image", "google/gemini-image", "image1"), true);
+});
 
 test("direct multi-view prompts and saved assets preserve view choices and legacy records", () => {
   const character = { id: "robot", name: "Robot", aliases: [], visualDescription: "A yellow robot" };

@@ -26,8 +26,11 @@ const GUIDES: Record<WorkspaceView, WorkspaceGuide> = {
   workflow: {
     title: "Workflow",
     steps: [
-      "Add input and model nodes from the library, then connect their ports.",
+      "Drag input and model nodes from the library onto the canvas, or click to add them, then connect their ports.",
+      "Drag a connector onto empty canvas and choose a compatible node to create and connect it.",
+      "Open Commercials to add product, character and location presets; generate and approve images before connecting them.",
       "Use Auto layout to arrange connected workflows and group related nodes.",
+      "Scroll the mouse wheel over the canvas to zoom, and use Fit View to find the whole graph.",
       "Use the VFX relighting workflow to extract a frame, create a lighting reference, and guide a video edit.",
       "The extracted frame can be edited with any listed image-edit model that accepts image references.",
       "Configure nodes and check the run mode and cost estimate before running; provider usage may be billed.",
@@ -35,13 +38,16 @@ const GUIDES: Record<WorkspaceView, WorkspaceGuide> = {
     ],
   },
   storyboard2: {
-    title: "Storyboard 2",
+    title: "Storyboard",
     steps: [
-      "Use Start fresh to reset the current Storyboard 2 canvas, then upload or paste a script.",
+      "Use Start fresh to reset the current Storyboard canvas, then upload or paste a script.",
+      "Drag a connector onto empty canvas and choose a compatible node to create and connect it.",
+      "Scroll the mouse wheel over the canvas to zoom, and use Fit View to find the whole graph.",
       "Add a first storyboard and generate a single image in black and white or colour.",
       "Analyze characters and locations, then generate and approve multi-view character and location sheets. Location sheets can optionally include a top view.",
       "In location review, optionally generate a detailed description for each location and check its separate assumptions before approval.",
       "After approving a character sheet and location image, generate the automatically connected updated storyboard at the bottom. A 360° video is optional and requires a reference-to-video model for multi-view sheets.",
+      "Below an updated storyboard image, detect and review crops in the Panel splitter. Save them, then send them to Video editor Footage to create still clips.",
       "Cloud analysis and generation can incur provider charges.",
     ],
   },
@@ -60,7 +66,9 @@ const GUIDES: Record<WorkspaceView, WorkspaceGuide> = {
     title: "Compositor",
     steps: [
       "Drag the divider below the Viewer to resize it and the node graph.",
+      "Scroll the mouse wheel over the node graph to zoom, and use Fit View to find the whole graph.",
       "Start with a template or add nodes, then connect their image ports.",
+      "Drag a connector onto empty canvas and choose a compatible node to create and connect it.",
       "Send frame exports to Workflow as 640 × 360 images for use as lighting references.",
       "Choose 720p, 1080p, or 4K UHD and landscape or portrait for PNG and WebM exports.",
       "Choose media in a Media node and preview the result in Viewer.",

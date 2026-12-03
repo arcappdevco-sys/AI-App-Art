@@ -1,3 +1,5 @@
+import type { ProjectManifestAsset } from "./project-manifest";
+
 export type RationalFrameRate = {
   numerator: number;
   denominator: number;
@@ -35,11 +37,65 @@ export type ProjectMediaAsset = {
   revision?: number;
 };
 
+export function projectMediaFromManifest(
+  assets: readonly ProjectMediaAsset[],
+  projectAssets: readonly ProjectManifestAsset[],
+): ProjectMediaAsset[] {
+  const revisions = new Map(assets.map((asset) => [asset.id, asset.revision]));
+  return projectAssets.map((asset) => ({
+    id: asset.id,
+    name: asset.name,
+    mediaKind: asset.mediaKind,
+    mimeType: asset.mimeType,
+    source: { kind: "storage", storageKey: asset.id },
+    metadata: asset.metadata,
+    revision: revisions.get(asset.id),
+  }));
+}
+
 export function workflowOutputMediaId(workflowId: string, nodeId: string, port: string): string {
   if (!workflowId.trim() || !nodeId.trim() || !port.trim()) {
     throw new Error("Workflow output media requires workflow, node, and port IDs.");
   }
   return `workflow-output:${workflowId}:${nodeId}:${port}`;
+}
+
+export function collectWorkflowMedia(
+  workflowId: string,
+  nodes: readonly { id: string; data: unknown }[],
+  storyboard: unknown,
+  characters: unknown,
+  assets: readonly ProjectMediaAsset[],
+  projectAssetIds: readonly string[],
+): { assets: ProjectMediaAsset[]; projectAssetIds: string[]; missingIds: string[] } {
+  const knownIds = new Set([...assets.map((asset) => asset.id), ...projectAssetIds]);
+  const referenced = new Set<string>();
+  const missingIds = new Set<string>();
+  const urls = new Set<string>();
+  const visit = (value: unknown, key = "") => {
+    if (typeof value === "string") {
+      if (knownIds.has(value)) referenced.add(value);
+      if (/^(?:assetId|mediaAssetId|projectAssetId|heroAssetId|sheetAssetId|referenceImageMediaAssetId)$/i.test(key)
+        && value && !knownIds.has(value)) missingIds.add(value);
+      if (/^https?:\/\//i.test(value)) urls.add(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+    } else if (typeof value === "object" && value !== null) {
+      for (const [childKey, child] of Object.entries(value)) visit(child, childKey);
+    }
+  };
+  for (const node of nodes) visit(node.data);
+  visit(storyboard);
+  visit(characters);
+  const outputPrefixes = nodes.map((node) => `workflow-output:${workflowId}:${node.id}:`);
+  const isOutput = (id: string) => outputPrefixes.some((prefix) => id.startsWith(prefix));
+  return {
+    assets: assets.filter((asset) => referenced.has(asset.id)
+      || (asset.source.kind === "url" && urls.has(asset.source.url))
+      || isOutput(asset.id)),
+    projectAssetIds: projectAssetIds.filter((id) => referenced.has(id) || isOutput(id)),
+    missingIds: [...missingIds],
+  };
 }
 
 export async function workflowOutputSnapshotMediaId(
@@ -57,6 +113,32 @@ export async function workflowOutputSnapshotHash(url: string): Promise<string> {
   if (!/^https?:\/\//i.test(url)) throw new Error("Workflow video snapshots require an HTTP or HTTPS URL.");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function workflowImageSnapshotMediaId(
+  workflowId: string,
+  nodeId: string,
+  port: string,
+  value: string,
+): Promise<string> {
+  if (!workflowOutputMediaSource("image", value)) throw new Error("Workflow image snapshots require an image URL.");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${workflowOutputMediaId(workflowId, nodeId, port)}:saved:${hash}`;
+}
+
+export function extraWorkflowGeneratedImages(type: string, outputs: Record<string, unknown>): string[] {
+  if (!["fal/nano-banana", "fal/model"].includes(type) || typeof outputs.json !== "string") return [];
+  let response: unknown;
+  try {
+    response = JSON.parse(outputs.json);
+  } catch {
+    throw new Error("Could not read the generated images from the provider response.");
+  }
+  if (!isRecord(response) || !Array.isArray(response.images)) return [];
+  return [...new Set(response.images.flatMap((image: unknown) =>
+    isRecord(image) && typeof image.url === "string" && image.url !== outputs.image
+      && workflowOutputMediaSource("image", image.url) ? [image.url] : []))];
 }
 
 export function workflowOutputMediaSource(

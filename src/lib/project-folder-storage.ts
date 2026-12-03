@@ -469,40 +469,48 @@ export async function importProjectPackage(packageFile: Blob): Promise<FileSyste
   }
 }
 
+let projectMediaWriteQueue: Promise<void> = Promise.resolve();
+
 export async function addMediaToProjectFolder(
   handle: FileSystemDirectoryHandle,
   manifest: ProjectManifest,
   asset: ProjectMediaAsset,
   file: File,
 ): Promise<ProjectManifest> {
-  if (manifest.assets.some((entry) => entry.id === asset.id)) {
-    throw new Error(`"${asset.name}" is already in this project.`);
-  }
-  if (file.size <= 0) throw new Error(`"${asset.name}" is empty and cannot be added to the project.`);
+  const copying = projectMediaWriteQueue.then(async () => {
+    const current = await readProjectManifest(handle);
+    if (!current || current.id !== manifest.id) throw new Error("The selected project folder changed.");
+    if (current.assets.some((entry) => entry.id === asset.id)) {
+      throw new Error(`"${asset.name}" is already in this project.`);
+    }
+    if (file.size <= 0) throw new Error(`"${asset.name}" is empty and cannot be added to the project.`);
 
-  const relativePath = `Media/Originals/${crypto.randomUUID()}-${safeMediaFileName(file.name)}`;
-  const fileHandle = await getFileHandleAtPath(handle, relativePath, true);
-  const writable = await fileHandle.createWritable();
-  await writable.write(file);
-  await writable.close();
+    const relativePath = `Media/Originals/${crypto.randomUUID()}-${safeMediaFileName(file.name)}`;
+    const fileHandle = await getFileHandleAtPath(handle, relativePath, true);
+    const writable = await fileHandle.createWritable();
+    await writable.write(file);
+    await writable.close();
 
-  const entry: ProjectManifestAsset = {
-    id: asset.id,
-    name: asset.name,
-    mediaKind: asset.mediaKind,
-    mimeType: file.type || asset.mimeType,
-    relativePath,
-    proxyPath: null,
-    sizeBytes: file.size,
-    sha256: null,
-    metadata: asset.metadata,
-  };
-  const updatedManifest = normalizeProjectManifest({
-    ...manifest,
-    updatedAt: new Date().toISOString(),
-    assets: [...manifest.assets, entry],
+    const entry: ProjectManifestAsset = {
+      id: asset.id,
+      name: asset.name,
+      mediaKind: asset.mediaKind,
+      mimeType: file.type || asset.mimeType,
+      relativePath,
+      proxyPath: null,
+      sizeBytes: file.size,
+      sha256: null,
+      metadata: asset.metadata,
+    };
+    const updatedManifest = normalizeProjectManifest({
+      ...current,
+      updatedAt: new Date().toISOString(),
+      assets: [...current.assets, entry],
+    });
+    return saveProjectManifest(handle, updatedManifest);
   });
-  return saveProjectManifest(handle, updatedManifest);
+  projectMediaWriteQueue = copying.then(() => undefined, () => undefined);
+  return copying;
 }
 
 export async function readProjectMediaFile(

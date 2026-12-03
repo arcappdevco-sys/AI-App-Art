@@ -1,6 +1,7 @@
 "use client";
 import { fal } from "@fal-ai/client";
 import type { NodeDef, PortType } from "./types";
+import { commercialDefinitions } from "./commercial";
 import { SEEDANCE_MODELS, buildSeedanceRequest } from "./seedance";
 import { VEO_MODELS, buildVeoRequest } from "./veo";
 import { OMNI_DEFAULTS, OMNI_MODELS, OMNI_TASKS, buildOmniRequest } from "./omni";
@@ -127,6 +128,16 @@ const storyboardSheetImage: NodeDef = {
     }
     return { image: params.resolvedStoryboardImage };
   },
+};
+
+const storyboardPanelSplitter: NodeDef = {
+  type: "storyboard2/panel-splitter",
+  label: "Panel splitter",
+  category: "Assistant",
+  inputs: { image: "image" },
+  outputs: {},
+  params: [],
+  execute: async () => ({}),
 };
 
 const storyboardCharacterReview: NodeDef = {
@@ -1347,8 +1358,8 @@ const flux3Video: NodeDef = {
 
 export const registry: Record<string, NodeDef> = Object.fromEntries(
   [
-    prompt, number, image, videoInput, storyboardScript, storyboardShotBreakdown, storyboardFrames, storyboardShot, storyboardSheetBoard, storyboardSheetImage, storyboardCharacterReview, storyboardLocationReview, storyboardHero, storyboardSheet, storyboardTurnaround, storyboardTurnaroundVideo, storyboardLocationHero, storyboardLocationSheet, storyboardLocationVideo, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
+    prompt, number, image, videoInput, storyboardScript, storyboardShotBreakdown, storyboardFrames, storyboardShot, storyboardSheetBoard, storyboardSheetImage, storyboardPanelSplitter, storyboardCharacterReview, storyboardLocationReview, storyboardHero, storyboardSheet, storyboardTurnaround, storyboardTurnaroundVideo, storyboardLocationHero, storyboardLocationSheet, storyboardLocationVideo, promptAssistant, falModel, nanoBanana, geminiImage, gptImage,
     seedanceVideo, klingVideo, veoVideo, googleOmniVideo, wanVideo, miniMaxVideo, flux3Image, flux3Video,
-    vfxExtractFrame, vfxLightingReference, vfxVideoRefine, preview,
+    vfxExtractFrame, vfxLightingReference, vfxVideoRefine, preview, ...commercialDefinitions,
   ].map((d) => [d.type, d])
 );

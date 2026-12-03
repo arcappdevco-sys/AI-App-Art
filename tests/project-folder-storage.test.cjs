@@ -308,6 +308,22 @@ test("preserves all media copied sequentially into a project", async () => {
   assert.equal(await (await readProjectMediaFile(handle, manifest.assets[1])).text(), "media-second");
 });
 
+test("concurrent copies retain both media records even with a stale manifest", async () => {
+  const handle = createMemoryDirectoryHandle();
+  const { manifest } = await readOrCreateProjectManifest(handle);
+  const asset = (id) => ({
+    id, name: `${id}.png`, mediaKind: "image", mimeType: "image/png",
+    source: { kind: "storage", storageKey: id }, metadata: {},
+  });
+  await Promise.all(["one", "two"].map((id) =>
+    addMediaToProjectFolder(handle, manifest, asset(id), new File([id], `${id}.png`, { type: "image/png" }))));
+  const restored = await readOrCreateProjectManifest(handle);
+  assert.deepEqual(restored.manifest.assets.map((item) => item.id), ["one", "two"]);
+  for (const item of restored.manifest.assets) {
+    assert.equal(await (await readProjectMediaFile(handle, item)).text(), item.id);
+  }
+});
+
 test("reports project media files that are missing from disk", async () => {
   const handle = createMemoryDirectoryHandle();
   const { manifest } = await readOrCreateProjectManifest(handle);

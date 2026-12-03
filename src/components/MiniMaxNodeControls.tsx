@@ -499,7 +499,7 @@ export default function MiniMaxNodeControls({ nodeId, nodeData, workflowRunning 
           if (!outputUrl) throw new Error("Atlas completed the generation without returning a video URL.");
           setMiniMaxParams({ last_status: status, last_output_url: outputUrl });
           if (getNode(nodeId)) updateNodeData(nodeId, { outputs: { video: outputUrl } });
-          setMiniMaxState("Completed", "Download it if you want to keep it (retention unverified on Atlas).", "done");
+          setMiniMaxState("Completed", "Open a project to save automatically (retention unverified on Atlas).", "done");
           return;
         }
         if (status === "failed") {
@@ -782,7 +782,7 @@ export default function MiniMaxNodeControls({ nodeId, nodeData, workflowRunning 
         <div className="ff-minimax-output">
           <video controls preload="metadata" src={playable.src} />
           <a className="ff-minimax-action" href={params.last_output_url} download target="_blank" rel="noreferrer">Download</a>
-          <small>Download it if you want to keep it <span className="ff-minimax-unverified">retention unverified on Atlas</span>.</small>
+          <small>Open a project to save automatically; <span className="ff-minimax-unverified">retention unverified on Atlas</span>.</small>
         </div>
       )}
 
